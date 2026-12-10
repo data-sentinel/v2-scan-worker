@@ -19,6 +19,10 @@
 #    9  the worker: check-in, heartbeat, claiming, the queue, renewals, hand-ins, stopping
 #   10  the endpoints and serve()
 #
+#__version__ = '2026.49.1'    # standard 2026-49-105: one port setting (DS_SERVICE_EXTERNAL_PORT), check-in on the two base
+#                              calls, the check-in's answer on the report logged, queue_set_aside's shared sentence, /status
+#                              asks; contract 2026.48.60.24 (the optional calls of earlier databases are required); the speed
+#                              changes and the cleanup of note 2026-49-107; the worker document
 #__version__ = '2026.48.5'    # labels from docMetadata/LabelInfo.xml; a PDF's XMP and MSIP labels, and meta.pdf (version,
 #                              encryption, permissions, form, signatures); an HTML page's title and meta tags (note 2026-48-48)
 #__version__ = '2026.48.4'    # the worker's report as a document, sent at check-in (v_report) and again when it changes; reads
@@ -66,11 +70,11 @@ import ds_connect_lib
 # ===========================================================================
 # 1. VERSIONS, SETTINGS, LOGGING, CATALOGS
 # ===========================================================================
-VERSION = "2026.48.5"
+VERSION = "2026.49.1"
 WORKER_TYPE = "scan"
 STAGE = "scan"
-STANDARD = "worker-core-standard 2026-48-37"
-STANDARD_EDITION = "2026-48-37"
+STANDARD = "worker-core-standard 2026-48-37, with the changes of 2026-49-105"
+STANDARD_EDITION = "2026-49-105"
 
 # what this worker can read, by data source type; the capabilities are these, less any whose driver
 # the image lacks (ds_connect_lib.types()) or, for directory, when no file roots are set
@@ -101,11 +105,15 @@ HEAD = 8192
 
 _MB = 1024 * 1024
 
-# the functions this worker calls, with the parameters it sends; optional ones are used when present
-CONTRACT = {
+# The functions this worker calls, with the parameters it sends (contract 2026.48.60.24), in two parts (standard
+# 2026-49-105 §3): the base, enough to check in and be seen, and the job. The worker checks in as soon as the base
+# holds; while the job doesn't, it says so in its heartbeat and asks for no work.
+CONTRACT_BASE = {
     "sys_post_worker_checkin": ("v_worker_type", "v_worker_name", "v_worker_version", "v_address", "v_port", "v_capabilities", "v_report"),
-    "sys_post_worker_report": ("v_worker_id", "v_report"),
     "sys_post_worker_heartbeat": ("v_worker_id", "v_status", "v_health"),
+}
+CONTRACT_JOB = {
+    "sys_post_worker_report": ("v_worker_id", "v_report"),
     "sys_get_partitions_held": ("v_worker_id",),
     "sys_post_partition_claim_next": ("v_worker_id",),
     "sys_post_partition_renew": ("v_run_id", "v_stage", "v_partition_id", "v_worker_id", "v_attempt", "v_progress", "v_checkpoint"),
@@ -117,9 +125,7 @@ CONTRACT = {
     "sys_post_scan_batch": ("v_run_id", "v_partition_id", "v_worker_id", "v_attempt", "v_objects"),
     "sys_get_known_content": ("v_run_id", "v_partition_id", "v_worker_id", "v_attempt", "v_sha256"),
 }
-CONTRACT_OPTIONAL = ("sys_get_known_content", "sys_post_worker_report")
-# parameters looked for at the contract check and sent only when the function takes them (standard 2026-48-37 §5, §6)
-CONTRACT_OPTIONAL_PARAMS = {"sys_post_worker_checkin": ("v_report",)}
+CONTRACT = dict(CONTRACT_BASE, **CONTRACT_JOB)
 
 # the SQL type of every parameter sent, so each call is unambiguous
 PARAM_TYPES = {
@@ -169,9 +175,9 @@ class Settings(object):
             raise SettingsError("DS_SERVICE", "is required")
         if not re.match(r"^[A-Za-z0-9_.-]{1,60}$", self.service):
             raise SettingsError("DS_SERVICE", "must be 1 to 60 letters, digits, dots, dashes or underscores")
-        self.port = self._int("DS_SERVICE_PORT", 5540, 1, 65535)
+        # one port (standard 2026-49-105 §1): listened on inside the container and given at check-in
+        self.port = self._int("DS_SERVICE_EXTERNAL_PORT", 5540, 1, 65535)
         self.external_host = (env.get("DS_SERVICE_EXTERNAL_HOST") or self.service).strip()
-        self.external_port = self._int("DS_SERVICE_EXTERNAL_PORT", self.port, 1, 65535)
 
         self.secrets_dir = (env.get("DS_SECRETS_DIR") or "/run/secrets").rstrip("/") or "/"
         self.db_host = self._db_value("DS_DB_HOST", "repository_host", None)
@@ -325,9 +331,8 @@ SECRET_FILES = ("repository_host", "repository_port", "repository_name", "reposi
 REQUIRED_SETTINGS = ("DS_SERVICE",)
 SETTINGS_SPEC = (
     ("DS_SERVICE", "value", None),
-    ("DS_SERVICE_PORT", "value", "5540"),
     ("DS_SERVICE_EXTERNAL_HOST", "connection", "the service's name"),
-    ("DS_SERVICE_EXTERNAL_PORT", "value", lambda env: (env.get("DS_SERVICE_PORT") or "").strip() or "5540"),
+    ("DS_SERVICE_EXTERNAL_PORT", "value", "5540"),
     ("DS_SECRETS_DIR", "path", "/run/secrets"),
     ("DS_DB_HOST", "connection", "the secret file repository_host"),
     ("DS_DB_PORT", "connection", "the secret file repository_port, else the standard's"),
@@ -670,9 +675,10 @@ HEALTH = collections.OrderedDict([
     # scan's own
     ("waiting_for_space", "Waiting for free space in the working folder on run {run_id}"),
     ("work_dir_unusable", "The worker can't use the folder set by {setting}: the {step} step failed"),
-    ("queue_set_aside", "A queue was set aside after the database refused it three times"),
+    ("queue_set_aside", "A queue of run {run_id} was set aside after the database refused it three times"),
 ])
-HEALTH_STANDARD = ("idle", "starting", "reconnecting", "stopping", "contract_missing", "working", "waiting_for_work", "winding_down")
+HEALTH_STANDARD = ("idle", "starting", "reconnecting", "stopping", "contract_missing", "working", "waiting_for_work", "winding_down",
+                   "queue_set_aside")
 
 
 def _sentence(text):
@@ -778,6 +784,8 @@ def clean_text(text):
     become spaces, NFC."""
     if not isinstance(text, str):
         return text
+    if text.isascii() and text.isprintable():               # no control character, nothing to normalize
+        return text
     if "\r" in text:
         text = text.replace("\r\n", "\n")
     if not text.isascii():
@@ -857,8 +865,7 @@ def json_safe(obj, depth=0):
     return pg_safe_str(str(obj))
 
 
-META_MAX = 16384           # the database's limit, in bytes of the JSON text (db 2026-48-02)
-META_TARGET = 15360        # what scan keeps meta under: the database's text and Python's can differ by a little
+META_TARGET = 15360        # what scan keeps meta under: the database allows 16,384 bytes of JSON text, and its text and Python's can differ by a little
 
 
 def _meta_bytes(meta):
@@ -1346,7 +1353,7 @@ class Scope(object):
         self.write = write                  # the run has a classify stage: working files are written
         self.full = full                    # a force run: no lookup, everything is read
         self.stop = stop_event
-        self.lookup = lookup                # sha256 -> {extracted, why, ...} or None; None when the function is absent
+        self.lookup = lookup                # sha256 -> {extracted, why, read_again, ...} or None; None in a force run and in tests
         self.budget = budget or Budget(settings.scan_tmp_max_mb * _MB)
         self.on_bytes = on_bytes
         self.touch = touch
@@ -1468,6 +1475,9 @@ class NullSink(object):
         pass
 
 
+_KEY_DUMPS = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+
 class Sink(object):
     """The working files of one object or part: part-NNNNN.parquet, shape text (data, ds_key) or rows
     (one column per source column, then ds_key), written under a temporary name in the run's folder and
@@ -1494,12 +1504,20 @@ class Sink(object):
         self._keys = []
         self._buf_chars = 0
         self._opened = False
+        self._key_pre = None
 
     def _key(self, row_id, other):
-        d = {"location_id": self.location_id, "ref": self.ref, "row_id": row_id, "run_id": self.run_id, "obj_type": self.obj_type}
+        """The row's ds_key, as json.dumps(..., ensure_ascii=False, separators=(",", ":")) writes it; the part that is the same on
+        every row of the sink is made once."""
+        pre = self._key_pre
+        if pre is None:
+            dumps = _KEY_DUMPS
+            pre = self._key_pre = ('{"location_id":' + dumps(self.location_id) + ',"ref":' + dumps(self.ref) + ',"row_id":',
+                                   ',"run_id":' + dumps(self.run_id) + ',"obj_type":' + dumps(self.obj_type))
+        rid = str(row_id) if type(row_id) is int else _KEY_DUMPS(row_id)
         if other:
-            d["other"] = other
-        return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
+            return pre[0] + rid + pre[1] + ',"other":' + _KEY_DUMPS(other) + "}"
+        return pre[0] + rid + pre[1] + "}"
 
     def add_text(self, text, row_id=None, other=None):
         self.rows += 1
@@ -1891,7 +1909,8 @@ def _xl_attr(elem, name):
 
 def _xl_iterparse(fobj, end_tags):
     from lxml import etree
-    for _event, elem in etree.iterparse(fobj, events=("end",), huge_tree=True, resolve_entities=False, no_network=True):
+    tags = ["{*}" + t for t in end_tags]
+    for _event, elem in etree.iterparse(fobj, events=("end",), tag=tags, huge_tree=True, resolve_entities=False, no_network=True):
         name = _xl_local(elem.tag)
         if name in end_tags:
             yield name, elem
@@ -2204,7 +2223,7 @@ def _type_of(value):
     v = value.strip()
     if not v:
         return None
-    if any(ch.isdigit() for ch in v) and _NUM_RE.match(v):
+    if _NUM_RE.match(v) and _DIGIT_RE.search(v):           # a match holds only [-+,.eE%] and \d, so a digit there is a \d
         return (value, _T_NUM)
     if _DATE_RE.match(v):
         return (value, _T_DATE)
@@ -2213,9 +2232,13 @@ def _type_of(value):
     return (value, _T_STR)
 
 
+_DIGIT_RE = re.compile(r"\d")
+_ESCAPED_RE = re.compile("[\udc80-\udcff]")
+
+
 def _fix_cell(s):
     """A cell read with surrogateescape: bytes that weren't UTF-8 are read again as cp1252."""
-    if any("\udc80" <= ch <= "\udcff" for ch in s):
+    if not s.isascii() and _ESCAPED_RE.search(s):
         return s.encode("utf-8", "surrogateescape").decode("cp1252", errors="replace")
     return s
 
@@ -3274,31 +3297,17 @@ def failed_from(exc):
 
 
 def skip_known(known, ti, write):
-    """Ruling 7: skip what was extracted, and what wasn't when this build still can't read that type.
-    A known container: its parts come from the database (ruling 6), unless parts_unread says some of them
-    wait for a classify stage this run has (DB-82 §6). Known without a classify stage: read again only when
-    this run has one.
-    From db 2026-48-07 the answer has read_again (note 2026-48-54): the database's own rule, which replaces
-    parts_unread and the no_classify_stage case. True: read it again with its extract, or open the container
-    (only when this run writes extracts). False: skipped as known, a container and content held as
-    no_classify_stage included; ruling 7 still reads a type this build can now read."""
+    """Whether content the database already holds is skipped, from its known-content answer (contract 2026.48.60.24).
+    read_again true (note 2026-48-54): read it again with its extract, or open the container, when this run writes
+    extracts. Otherwise skipped as known: what was extracted, a container (its parts come from the database, ruling 6)
+    and content held as no_classify_stage. Ruling 7: what wasn't extracted because an earlier build couldn't read its
+    type is read when this build can."""
     if not known:
         return False
-    if "read_again" in known:
-        if known.get("read_again") is True and write:
-            return False
-        if known.get("extracted") or known.get("why") in ("container", "no_classify_stage"):
-            return True
-        return ti.reader is None
-    if known.get("extracted"):
+    if known.get("read_again") is True and write:
+        return False
+    if known.get("extracted") or known.get("why") in ("container", "no_classify_stage"):
         return True
-    why = known.get("why")
-    if why == "container":
-        # note 2026-48-39: a known container with a part held as no_classify_stage is opened again in a run with
-        # classify, so those parts reach it; its other parts are then skipped parts. Otherwise it is skipped.
-        return not (write and known.get("parts_unread") is True)
-    if why == "no_classify_stage":
-        return not write
     return ti.reader is None
 
 
@@ -3794,8 +3803,9 @@ class Db(object):
         self.listen = None
         self.pool = None
         self.up = False
-        self.optional = set()       # optional functions found at the contract check
         self.missing = []           # what the contract check found missing
+        self.checked = False        # the contract has been checked at least once since the link came up
+        self.base_ok = False        # ... and the base holds: the worker may check in (standard 2026-49-105 §3)
 
     def _server_settings(self):
         return {"application_name": self.s.service, "tcp_keepalives_idle": "30", "tcp_keepalives_interval": "10",
@@ -3822,6 +3832,7 @@ class Db(object):
                                                   **self._conn_kw())
             for ch in LISTEN_CHANNELS:
                 await self.listen.add_listener(ch, self._notified)
+            self.checked = False
             self.up = True
         except (OSError, asyncio.TimeoutError, asyncpg.InterfaceError, asyncpg.CannotConnectNowError,
                 asyncpg.TooManyConnectionsError, asyncpg.InvalidPasswordError, asyncpg.InvalidAuthorizationSpecificationError,
@@ -3873,8 +3884,7 @@ class Db(object):
             raise ValueError("not in the contract")
         if self.pool is None:
             raise DbAway("closed")
-        names = [k for k in params if k in CONTRACT[fn]
-                 and (k not in CONTRACT_OPTIONAL_PARAMS.get(fn, ()) or fn + "." + k in self.optional)]
+        names = [k for k in params if k in CONTRACT[fn]]
         sql_text = "select sentinel.%s(%s)" % (fn, ", ".join("%s => $%d::%s" % (k, i + 1, PARAM_TYPES[k]) for i, k in enumerate(names)))
         args = [params[k] for k in names]
         try:
@@ -3898,7 +3908,7 @@ class Db(object):
 
     async def check_contract(self):
         """Every function exists, may be run, and has the parameters sent. Returns the missing ones (names of
-        functions, or function.parameter); the optional ones found are kept in self.optional."""
+        functions, or function.parameter). base_ok says whether the base part holds on its own."""
         import asyncpg
         if self.pool is None:
             raise DbAway("closed")
@@ -3915,20 +3925,9 @@ class Db(object):
         for r in rows:
             found[r["proname"]].append((set(r["names"]), r["can"]))
         missing = []
-        optional = set()
-        for fn, all_params in CONTRACT.items():
-            extra = CONTRACT_OPTIONAL_PARAMS.get(fn, ())
-            params = tuple(x for x in all_params if x not in extra)
+        for fn, params in CONTRACT.items():
             variants = found.get(fn, [])
-            ok = any(set(params) <= names and can for names, can in variants)
-            if ok:
-                if fn in CONTRACT_OPTIONAL:
-                    optional.add(fn)
-                for x in extra:
-                    if any(set(params) | {x} <= names and can for names, can in variants):
-                        optional.add(fn + "." + x)
-                continue
-            if fn in CONTRACT_OPTIONAL:
+            if any(set(params) <= names and can for names, can in variants):
                 continue
             if not variants:
                 missing.append(fn)
@@ -3937,8 +3936,9 @@ class Db(object):
             else:
                 best = max(variants, key=lambda v: len(set(params) & v[0]))[0]
                 missing.extend(fn + "." + p for p in params if p not in best)
-        self.optional = optional
         self.missing = missing
+        self.base_ok = not any(m.split(".")[0].split(" ")[0] in CONTRACT_BASE for m in missing)
+        self.checked = True
         return missing
 
 
@@ -4069,6 +4069,12 @@ def _classifications_seen(block):
     return len(names) if isinstance(names, list) else "absent"
 
 
+def recheck_wait(tries):
+    """What is checked again until it holds (the contract, the folders): at 5, 15 and 30 seconds, then every 60."""
+    waits = (5, 15, 30)
+    return waits[tries] if tries < len(waits) else CONTRACT_RECHECK_SEC
+
+
 def check_folders(settings):
     """The folders the worker writes: DS_SCAN_TMP (its own subfolder), then DS_WORK_DIR. Each is created if
     missing, listed, and written to. On the way, this service's leftovers are removed and run folders older
@@ -4141,6 +4147,7 @@ class Worker(object):
         self.problem = None
         self.work = health_item("starting")
         self.last_ask = None
+        self.asks = 0                   # asks for work since the start (standard 2026-49-105 §5)
         self.contract_ok = False
         self.contract_next = 0.0
         self.contract_tries = 0
@@ -4181,23 +4188,22 @@ class Worker(object):
             elif self.dir_problem:
                 problem = health_item("work_dir_unusable", setting=self.dir_problem["setting"], step=self.dir_problem["step"])
             elif self.set_aside is not None:
-                problem = health_item("queue_set_aside", **self.set_aside)
+                problem = health_item("queue_set_aside", run_id=self.set_aside["run_id"])
             else:
                 problem = health_item("starting")
-        detail = {"last_ask": self.last_ask, "queues_done": self.queues_done, "threads": self.s.threads,
+        detail = {"last_ask": self.last_ask, "asks": self.asks, "queues_done": self.queues_done, "threads": self.s.threads,
                   "types": self.capabilities[STAGE]["types"], "noatime_refused": NOATIME_REFUSED[0]}
         if self.queue is not None:
             detail.update(self.queue.detail())
         out = {"ready": self.ready, "problem": problem, "work": self.work, "detail": detail}
         if len(json.dumps(out)) > 3900:
-            out["detail"] = {"last_ask": self.last_ask}
+            out["detail"] = {"last_ask": self.last_ask, "asks": self.asks}
         return out
 
     def status_json(self):
         return {"worker": {"name": self.s.service, "type": WORKER_TYPE, "version": self.version, "worker_id": self.worker_id,
                            "status": self.status, "step": self.step, "standard": STANDARD},
-                "database": {"up": self.db.up, "contract_ok": self.contract_ok, "missing": list(self.db.missing),
-                             "optional": sorted(self.db.optional)},
+                "database": {"up": self.db.up, "contract_ok": self.contract_ok, "missing": list(self.db.missing)},
                 "holding": self.queue.holding() if self.queue is not None else None,
                 "health": self.health()}
 
@@ -4232,8 +4238,7 @@ class Worker(object):
             self.keeper_wake.set()
 
     def _contract_wait(self):
-        waits = (5, 15, 30)
-        w = waits[self.contract_tries] if self.contract_tries < len(waits) else CONTRACT_RECHECK_SEC
+        w = recheck_wait(self.contract_tries)
         self.contract_tries += 1
         return w
 
@@ -4296,8 +4301,7 @@ class Worker(object):
             self.dir_tries = 0
             return
         self.dir_problem = problem
-        waits = (5, 15, 30)
-        wait = waits[self.dir_tries] if self.dir_tries < len(waits) else CONTRACT_RECHECK_SEC
+        wait = recheck_wait(self.dir_tries)
         self.dir_tries += 1
         self.dir_next = time.monotonic() + wait
         log.error(kv("folder_unusable", setting=problem["setting"], path=problem["path"], tried=problem["step"], error=problem["error"],
@@ -4351,16 +4355,18 @@ class Worker(object):
 
     # ---------------------------------------------------------------- check-in and heartbeat
     async def checkin(self):
+        """Standard 2026-49-105 §3: as soon as the base part of the contract holds, whatever the job part says; the
+        answer's report and report_problem are logged (§4), and an invalid report doesn't stop the worker."""
         while self.worker_id is None and not self.done.is_set():
             try:
-                await self.wait_db_up()
+                await self.wait_base()
                 ans = await self.db.call("sys_post_worker_checkin", v_worker_type=WORKER_TYPE, v_worker_name=self.s.service,
-                                         v_worker_version=self.version, v_address=self.s.external_host, v_port=self.s.external_port,
+                                         v_worker_version=self.version, v_address=self.s.external_host, v_port=self.s.port,
                                          v_capabilities=self.capabilities, v_report=self.report())
                 self.worker_id = int(ans["worker_id"])
                 self.status = "starting"
                 log.info(kv("checked_in", worker_id=self.worker_id, types=",".join(self.capabilities[STAGE]["types"]) or "-",
-                            report="sent" if "sys_post_worker_checkin.v_report" in self.db.optional else "not_taken"))
+                            report=ans.get("report") or "-", report_problem=ans.get("report_problem") or "-"))
             except DbAway:
                 self.db_lost()
             except ContractBroken:
@@ -4381,8 +4387,8 @@ class Worker(object):
             return None
 
     async def send_report(self):
-        """Standard 2026-48-37 §18.2: the report again when something in it changes, when the database takes it."""
-        if self.worker_id is None or "sys_post_worker_report" not in self.db.optional:
+        """Standard 2026-48-37 §18.2: the report again when something in it changes."""
+        if self.worker_id is None or not self.contract_ok:
             return
         try:
             await self.db.call("sys_post_worker_report", timeout=20, v_worker_id=self.worker_id, v_report=self.report())
@@ -4390,8 +4396,9 @@ class Worker(object):
         except (Refused, DbAway, ContractBroken) as e:
             log.warning(kv("report_not_sent", error=type(e).__name__))
 
-    async def wait_db_up(self):
-        while not self.db.up:
+    async def wait_base(self):
+        """The link up and the contract checked, with its base part whole."""
+        while not (self.db.up and self.db.checked and self.db.base_ok):
             if self.done.is_set():
                 raise Shutdown()
             await asyncio.sleep(0.5)
@@ -4482,6 +4489,7 @@ class Worker(object):
                 continue
             try:
                 self.last_ask = _now_iso()
+                self.asks += 1
                 ans = await self.db.call("sys_post_partition_claim_next", v_worker_id=self.worker_id)
             except DbAway:
                 self.db_lost()
@@ -4697,7 +4705,7 @@ class QueueRun(object):
         elif self.source_type == "postgres":
             self.conns = TableConnections("postgres", connection, self.s)
             await loop.run_in_executor(self.w.executor, self.conns.get)
-        lookup = self.lookup if (not self.full and "sys_get_known_content" in self.w.db.optional) else None
+        lookup = self.lookup if not self.full else None
         self.scope = Scope(self.s, self.run_id, self.write, self.full, self.stop_event, lookup=lookup, on_bytes=self._on_bytes)
         connection = None
 
