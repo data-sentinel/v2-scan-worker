@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.13,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "ds_rows"
+version = "2026.49.3"
+description = "Data Sentinel scan: a workbook's sheet in, its rows out as cleaned text columns"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+classifiers = ["Programming Language :: Rust", "Programming Language :: Python :: Implementation :: CPython"]
+
+[tool.maturin]
+bindings = "pyo3"
+strip = true

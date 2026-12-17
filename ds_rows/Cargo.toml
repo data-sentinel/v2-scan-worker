@@ -1,0 +1,25 @@
+[package]
+name = "ds_rows"
+version = "2026.49.3"
+edition = "2021"
+description = "Data Sentinel scan: a workbook's sheet in, its rows out as cleaned text columns"
+license-file = "LICENSE"
+publish = false
+
+[lib]
+name = "ds_rows"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "=0.23.5", features = ["extension-module", "abi3-py311"] }
+quick-xml = "=0.36.2"
+# Unicode 15.1, the version Python 3.13's unicodedata has: NFC gives the same text as clean_text's
+unicode-normalization = "=0.1.23"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+crc32fast = "=1.5.6"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"

@@ -19,6 +19,18 @@
 #    9  the worker: check-in, heartbeat, claiming, the queue, renewals, hand-ins, stopping
 #   10  the endpoints and serve()
 #
+#__version__ = '2026.49.4'    # a ZIP inside held back until its last entry is read, failing alone with none of its entries
+#                              handed in (note 2026-49-185 §3.1); the processors the worker may use on the start line, with a
+#                              warning when DS_SCAN_THREADS is above them (§3.3); a delimited file holding a character newer
+#                              than Unicode 15.1 that pyarrow normalizes goes the present way (§3.4); ds_rows by its own names
+#__version__ = '2026.49.3'    # delimited files read by pyarrow in 8 MB blocks, two passes, with today's code as the way back for
+#                              what it can't read exactly (note 2026-49-180 §2); xlsx sheets walked by ds_rows, the compiled
+#                              walk, with today's walk as the way back (§3); a hand-in at 10 seconds or 500 objects (§4); bytes
+#                              on a sheet and on a failed contained object, in_hand for as many objects as readers (note 176)
+#__version__ = '2026.49.2'    # contract 2026.48.60.25: objects announced in four cases, tries, a lost hand-in reported; what
+#                              is read of an object in hand handed in at each hand-in, in listing order (note 2026-49-169);
+#                              the hand-in on its own one-minute clock, beside the reading; in_hand at each renewal; known
+#                              content looked up in batches; folder_unusable; db_connect_failed (note 2026-49-117)
 #__version__ = '2026.49.1'    # standard 2026-49-105: one port setting (DS_SERVICE_EXTERNAL_PORT), check-in on the two base
 #                              calls, the check-in's answer on the report logged, queue_set_aside's shared sentence, /status
 #                              asks; contract 2026.48.60.24 (the optional calls of earlier databases are required); the speed
@@ -70,11 +82,11 @@ import ds_connect_lib
 # ===========================================================================
 # 1. VERSIONS, SETTINGS, LOGGING, CATALOGS
 # ===========================================================================
-VERSION = "2026.49.1"
+VERSION = "2026.49.5"
 WORKER_TYPE = "scan"
 STAGE = "scan"
-STANDARD = "worker-core-standard 2026-48-37, with the changes of 2026-49-105"
-STANDARD_EDITION = "2026-49-105"
+STANDARD = "worker-core-standard 2026-48-37, with the changes of 2026-49-105 and 2026-49-187"
+STANDARD_EDITION = "2026-49-187"
 
 # what this worker can read, by data source type; the capabilities are these, less any whose driver
 # the image lacks (ds_connect_lib.types()) or, for directory, when no file roots are set
@@ -83,8 +95,17 @@ SCAN_SOURCE_TYPES = ("directory", "postgres")
 # timers (seconds). The standard's numbers; the tests shorten them by setting these attributes
 HEARTBEAT_SEC = 30.0
 RENEW_SEC = 30.0
-BATCH_OBJECTS = 10000              # a hand-in at 10,000 objects (or 50,000 parts) or ...
-BATCH_SEC = 300.0                  # ... every five minutes, whichever comes first
+HANDIN_OBJECTS = 500               # a hand-in at 500 objects (or 50,000 contained objects) or ...
+BATCH_SEC = 10.0                   # ... 10 seconds after the last one, whichever comes first (note 2026-49-180 §4: fixed, not a setting)
+BATCH_OBJECTS = 10000              # the most objects in one call (db 2026-48-02); what waits for the hand-in stays under twice this
+HANDIN_CHECK_SEC = 1.0             # how often the hand-in's clock looks, whatever the readers are doing
+ANNOUNCE_AFTER_SEC = 10.0          # an object still in hand this long is announced (note 2026-49-169 §4, case 4)
+IN_HAND_REPORT_SEC = 60.0          # an object in hand this long is named in the renewal's in_hand (note 2026-49-163 §3.2)
+IN_HAND_MAX = 16                   # at most as many as the worker has readers (note 2026-49-176 §2), the longest held first
+IN_HAND_CONTRACT = (2026, 48, 60, 30)   # the edition whose check-in says it keeps in_hand; before it, in_hand is tried once
+LOOKUP_AHEAD = 64                  # objects fingerprinted ahead of their reading, so their known-content lookups go together
+LOOKUP_LINGER_SEC = 0.05           # a lookup waits at most this long for others to go with it
+HANDIN_TIMEOUTS_ALLOWED = 3        # the same hand-in timing out this many times running sets the queue aside (note 2026-49-117)
 STOP_LIMIT_SEC = 10.0              # scan's stop limit (architect note 2026-48-10 §3)
 SIGTERM_LIMIT_SEC = 30.0           # the standard's SIGTERM allowance
 RECONNECT_MAX_SEC = 30.0
@@ -97,7 +118,10 @@ META_DB_TYPES_MAX = 8000           # bytes of a table's meta.db_types before the
 TABLE_PART_ROWS = 50000            # rows per working-file part
 TEXT_PART_CHARS = 64 * 1024 * 1024 # a text part is also cut at this many characters
 TABLE_FETCH_ROWS = 5000            # rows per fetch on a server-side cursor
-CHECKPOINT_TOUCH_BYTES = 64 * 1024 * 1024   # an object this large is named in a checkpoint at once
+OBJECT_PARTS_MAX = 200000          # an object's contained objects, at every depth: the database's cap (note 2026-49-210 §3.2)
+SOURCE_BANDS_MS = (10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000)   # eleven bands: under each of these, and longer
+SOURCE_CONTRACT = (2026, 48, 60, 31)   # the edition that takes `source` in the renewal's progress (note 2026-49-210 §3.1)
+ANNOUNCE_BYTES = 64 * 1024 * 1024  # an object this large is announced before it is read (contract 2026.48.60.25)
 WORK_SPACE_RECHECK_SEC = 15.0
 STALE_RUN_FOLDER_DAYS = 7
 CHUNK = 4 * 1024 * 1024
@@ -105,7 +129,7 @@ HEAD = 8192
 
 _MB = 1024 * 1024
 
-# The functions this worker calls, with the parameters it sends (contract 2026.48.60.24), in two parts (standard
+# The functions this worker calls, with the parameters it sends (contract 2026.48.60.25), in two parts (standard
 # 2026-49-105 §3): the base, enough to check in and be seen, and the job. The worker checks in as soon as the base
 # holds; while the job doesn't, it says so in its heartbeat and asks for no work.
 CONTRACT_BASE = {
@@ -124,8 +148,14 @@ CONTRACT_JOB = {
     "sys_get_data_source_connection": ("v_data_source_id",),
     "sys_post_scan_batch": ("v_run_id", "v_partition_id", "v_worker_id", "v_attempt", "v_objects"),
     "sys_get_known_content": ("v_run_id", "v_partition_id", "v_worker_id", "v_attempt", "v_sha256"),
+    "sys_post_object_start": ("v_run_id", "v_stage", "v_partition_id", "v_worker_id", "v_attempt", "v_location_id", "v_alone"),
+    "sys_post_object_lost": ("v_run_id", "v_stage", "v_partition_id", "v_worker_id", "v_attempt", "v_location_id", "v_kind"),
 }
 CONTRACT = dict(CONTRACT_BASE, **CONTRACT_JOB)
+# Called where the database has them, never required (standard 2026-49-187 §1.3): checked with the contract, skipped where absent.
+CONTRACT_OPTIONAL = {
+    "sys_post_release_notes": ("v_worker_id", "v_hash", "v_notes"),
+}
 
 # the SQL type of every parameter sent, so each call is unambiguous
 PARAM_TYPES = {
@@ -134,6 +164,7 @@ PARAM_TYPES = {
     "v_stage": "text", "v_partition_id": "integer", "v_attempt": "integer", "v_progress": "jsonb", "v_checkpoint": "jsonb",
     "v_summary": "jsonb", "v_outcome": "text", "v_code": "text", "v_params": "jsonb", "v_text": "text", "v_after": "bigint",
     "v_limit": "integer", "v_data_source_id": "bigint", "v_objects": "jsonb", "v_sha256": "text[]", "v_report": "jsonb",
+    "v_location_id": "bigint", "v_alone": "boolean", "v_kind": "text", "v_hash": "text", "v_notes": "jsonb",
 }
 
 
@@ -215,8 +246,11 @@ class Settings(object):
 
         self.work_dir = self._abs("DS_WORK_DIR", "/mnt/datasets")
         self.scan_tmp = self._abs("DS_SCAN_TMP", "/mnt/scan_tmp")
-        self.threads = self._int("DS_SCAN_THREADS", 4, 1, 16)
+        self.threads = self._int("DS_SCAN_THREADS", 2, 1, 16)
         self.memory_mb = self._int("DS_SCAN_MEMORY_MB", 8, 1, 1024)
+        # the fast ways (note 2026-49-180): on unless set off; what either can't read exactly goes the present way
+        self.fast_delimited = self._switch("DS_SCAN_FAST_DELIMITED", True)
+        self.compiled_walk = self._switch("DS_SCAN_COMPILED_WALK", True)
 
         # the limits (architect note 2026-48-10, ruling 13)
         self.archive_max_depth = self._int("DS_ARCHIVE_MAX_DEPTH", 8, 1, 64)
@@ -230,6 +264,17 @@ class Settings(object):
         self.work_min_free_mb = self._int("DS_WORK_MIN_FREE_MB", 2048, 0, 10 ** 9)
 
     # -- helpers
+    def _switch(self, name, default):
+        raw = self._env.get(name)
+        if raw is None or str(raw).strip() == "":
+            return default
+        v = str(raw).strip().lower()
+        if v in ("on", "true", "1", "yes"):
+            return True
+        if v in ("off", "false", "0", "no"):
+            return False
+        raise SettingsError(name, "must be on or off")
+
     def _int(self, name, default, lo, hi):
         raw = self._env.get(name)
         if raw is None or str(raw).strip() == "":
@@ -288,11 +333,33 @@ class Settings(object):
         return {"service": self.service, "port": self.port, "poll_sec": self.poll_sec, "file_roots": len(self.file_roots),
                 "ca_bundle": bool(self.ca_bundle), "proxy": bool(self.https_proxy), "work_dir": self.work_dir,
                 "scan_tmp": self.scan_tmp, "threads": self.threads, "memory_mb": self.memory_mb,
+                "fast_delimited": self.fast_delimited, "compiled_walk": self.compiled_walk,
                 "archive_max_depth": self.archive_max_depth, "archive_max_mb": self.archive_max_mb,
                 "archive_entry_max_mb": self.archive_entry_max_mb, "archive_max_entries": self.archive_max_entries,
                 "archive_max_ratio": self.archive_max_ratio, "archive_ratio_min_mb": self.archive_ratio_min_mb,
                 "scan_tmp_max_mb": self.scan_tmp_max_mb, "object_max_mb": self.object_max_mb,
                 "work_min_free_mb": self.work_min_free_mb, "log_level": self.log_level}
+
+
+def _contract_numbers(text):
+    """The check-in's contract as four numbers, or None where the answer names none (a database before db 2026-48-31)."""
+    try:
+        parts = tuple(int(x) for x in str(text).strip().split("."))
+    except (TypeError, ValueError):
+        return None
+    return parts if len(parts) == 4 else None
+
+
+def release_notes_file(path=None):
+    """release_notes.json beside the code (standard 2026-49-187 §1.1): (document, sha256 of its bytes in lower-case
+    hexadecimal), or (None, None) when it can't be read."""
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "release_notes.json")
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        return json.loads(data.decode("utf-8")), hashlib.sha256(data).hexdigest()
+    except (OSError, ValueError):
+        return None, None
 
 
 def file_state(path):
@@ -348,8 +415,10 @@ SETTINGS_SPEC = (
     ("NO_PROXY", "connection", None, ("no_proxy",)),
     ("DS_WORK_DIR", "dir_write", "/mnt/datasets"),
     ("DS_SCAN_TMP", "dir_write", "/mnt/scan_tmp"),
-    ("DS_SCAN_THREADS", "value", "4"),
+    ("DS_SCAN_THREADS", "value", "2"),
     ("DS_SCAN_MEMORY_MB", "value", "8"),
+    ("DS_SCAN_FAST_DELIMITED", "value", "on"),
+    ("DS_SCAN_COMPILED_WALK", "value", "on"),
     ("DS_ARCHIVE_MAX_DEPTH", "value", "8"),
     ("DS_ARCHIVE_MAX_MB", "value", "20480"),
     ("DS_ARCHIVE_ENTRY_MAX_MB", "value", "4096"),
@@ -646,10 +715,10 @@ REASONS = collections.OrderedDict([
     ("object_unreadable", ("The object couldn't be read: {reason}", ("reason",))),
     ("object_gone", ("The object was no longer there", ())),
     ("unexpected", ("The worker failed unexpectedly: {reason}", ("reason",))),
-    ("worker_stopped", ("The worker stopped while reading this object on an earlier try", ())),
     ("archive_too_deep", ("The archive is nested more than {limit} levels deep", ("limit",))),
     ("archive_too_large", ("The archive expands to more than {limit_mb} MB", ("limit_mb",))),
     ("archive_too_many_entries", ("The archive holds more than {limit} entries", ("limit",))),
+    ("object_too_many_contained", ("The object holds more than {limit} contained objects", ("limit",))),
     ("archive_ratio_exceeded", ("An entry expands to more than {limit} times its compressed size", ("limit",))),
     ("object_too_large", ("The object is larger than the limit of {limit_mb} MB", ("limit_mb",))),
     ("path_outside_root", ("The object's path leads outside the data source's root", ())),
@@ -665,6 +734,7 @@ HEALTH = collections.OrderedDict([
     # the five every worker has, word for word as every worker sends them (architect note 2026-48-23)
     ("idle", "Idle"),
     ("starting", "The worker is still starting"),
+    ("loading", "Loading {what} ({step} of {steps})"),
     ("reconnecting", "The worker is reconnecting to the database"),
     ("stopping", "The worker is stopping"),
     ("contract_missing", "The database is missing functions this worker needs"),
@@ -674,11 +744,12 @@ HEALTH = collections.OrderedDict([
     ("winding_down", "Finishing up on run {run_id}"),
     # scan's own
     ("waiting_for_space", "Waiting for free space in the working folder on run {run_id}"),
-    ("work_dir_unusable", "The worker can't use the folder set by {setting}: the {step} step failed"),
-    ("queue_set_aside", "A queue of run {run_id} was set aside after the database refused it three times"),
+    # every worker's, with the same sentence (note 2026-49-117 §3): a folder it needs and can't use
+    ("folder_unusable", "The worker can't use the folder set by {setting}: the {step} step failed"),
+    ("queue_set_aside", "A queue of run {run_id} was set aside after the database refused it or didn't answer three times"),
 ])
-HEALTH_STANDARD = ("idle", "starting", "reconnecting", "stopping", "contract_missing", "working", "waiting_for_work", "winding_down",
-                   "queue_set_aside")
+HEALTH_STANDARD = ("idle", "starting", "loading", "reconnecting", "stopping", "contract_missing", "working", "waiting_for_work", "winding_down",
+                   "folder_unusable", "queue_set_aside")
 
 
 def _sentence(text):
@@ -742,7 +813,13 @@ class QueueAbort(Exception):
 
 
 class DbAway(Exception):
-    """The database is out of reach."""
+    """The database is out of reach. kind says how a call was lost (contract 2026.48.60.25, §2.6): call_timeout,
+    backend_lost, or crash (57P02, another backend crashed: sent again, never reported)."""
+
+    def __init__(self, cls, kind="backend_lost"):
+        super().__init__(cls)
+        self.cls = cls
+        self.kind = kind
 
 
 class ContractBroken(Exception):
@@ -776,6 +853,7 @@ _unwanted[10] = 10
 _unwanted[13] = 10
 _unwanted[9] = 32
 _CLEAN_TBL = str.maketrans(_unwanted)
+_ASCII_CHANGED_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")    # what clean_text changes in ASCII text (CR too)
 MAX_UNIT_CHARS = 20000
 
 
@@ -784,7 +862,7 @@ def clean_text(text):
     become spaces, NFC."""
     if not isinstance(text, str):
         return text
-    if text.isascii() and text.isprintable():               # no control character, nothing to normalize
+    if text.isascii() and (text.isprintable() or not _ASCII_CHANGED_RE.search(text)):    # nothing it would change: LF is kept
         return text
     if "\r" in text:
         text = text.replace("\r\n", "\n")
@@ -976,6 +1054,7 @@ class Source(object):
         self._budget = budget
         self._budgeted = budgeted
         self._copies = []           # copies made for a library that opens files itself
+        self.watch = None           # an object's Progress: the handle the reader opens is how far it has read
 
     @property
     def ext(self):
@@ -984,11 +1063,15 @@ class Source(object):
 
     def open(self):
         if self.data is not None:
-            return io.BytesIO(self.data)
-        if self.noatime is not None:
+            fh = io.BytesIO(self.data)
+        elif self.noatime is not None:
             fd, _held = open_customer_fd(self.path, follow=True, noatime=self.noatime)
-            return os.fdopen(fd, "rb")
-        return open(self.path, "rb")
+            fh = os.fdopen(fd, "rb")
+        else:
+            fh = open(self.path, "rb")
+        if self.watch is not None:
+            self.watch.reading(fh)
+        return fh
 
     def bytes(self):
         """The whole object in memory: only for objects under the memory threshold."""
@@ -1126,15 +1209,27 @@ def spool_stream(read_chunk, name, ctx, declared=None, compressed=None, archive_
         raise
 
 
-def hash_in_place(fobj, ctx, touch=None):
+def hash_in_place(fobj, ctx, touch=None, clock=None, opened_at=None):
     """A file on a mounted share is already on disk: it is read in place, in chunks, for its SHA-256 and
-    its first bytes. Returns (sha256, size, head)."""
+    its first bytes. Returns (sha256, size, head). With a clock (an object's first read from its source), each read
+    is timed: the first byte from opened_at, and the seconds inside read."""
     h = hashlib.sha256()
     n = 0
     head = b""
     while True:
         ctx.check()
-        chunk = fobj.read(CHUNK)
+        if clock is None:
+            chunk = fobj.read(CHUNK)
+        else:
+            t = time.perf_counter()
+            chunk = fobj.read(CHUNK)
+            t2 = time.perf_counter()
+            clock.wait += t2 - t
+            if clock.first_byte is None:
+                clock.first_byte = t2 - (opened_at if opened_at is not None else t)
+            else:
+                clock.flow += t2 - t
+            clock.bytes += len(chunk)
         if not chunk:
             break
         if not head:
@@ -1343,11 +1438,108 @@ def identify(src):
 # ===========================================================================
 # 5. WORKING FILES FOR CLASSIFY, AND THE CONTEXT OF ONE READ
 # ===========================================================================
+def _band(seconds):
+    """The band of a time: 0 for under 10 ms ... 9 for under 10 s, 10 for longer."""
+    ms = seconds * 1000.0
+    for i, edge in enumerate(SOURCE_BANDS_MS):
+        if ms < edge:
+            return i
+    return len(SOURCE_BANDS_MS)
+
+
+class SourceClock(object):
+    """One object's first read from its source, as its reader times it (note 2026-49-210 §3.1): the open and every
+    read of the fingerprint pass, or a table's statements and fetches. Seconds and counts only; one reader writes it."""
+
+    __slots__ = ("begun", "first_byte", "wait", "flow", "bytes", "busy", "rows", "first_row", "table")
+
+    def __init__(self):
+        self.begun = False          # a read was begun: the file opened (or its open tried), the table's query sent
+        self.first_byte = None      # seconds from the open, or the query, to the first byte (or the end without one)
+        self.wait = 0.0             # seconds inside the source's calls
+        self.flow = 0.0             # seconds inside them after the first byte
+        self.bytes = 0
+        self.busy = 0.0             # the reader's own seconds on the object, both passes
+        self.rows = 0
+        self.first_row = None
+        self.table = False
+
+
+class SourceMeter(object):
+    """What scan measures of a source, for one queue: totals since the claim (note 2026-49-210 §3.1). Counts and
+    seconds only, never a name, a path or a value; fixed in size, nothing kept by object. Safe from every thread.
+    first_row_ms and rows are a database's only (contract 2026.48.60.31): a file system's queue leaves them out."""
+
+    KEYS = ("reads", "first_byte_ms", "bytes", "flow_seconds", "wait_seconds", "work_seconds", "throttled",
+            "throttled_seconds", "connects", "connect_ms", "first_row_ms", "rows")
+    TABLE_KEYS = ("first_row_ms", "rows")
+
+    def __init__(self, table=False):
+        self.table = table          # the queue's source is a database
+        self.lock = threading.Lock()
+        n = len(SOURCE_BANDS_MS) + 1
+        self.reads = 0
+        self.first_byte = [0] * n
+        self.bytes = 0
+        self.flow = 0.0
+        self.wait = 0.0
+        self.work = 0.0
+        self.throttled = 0
+        self.throttled_sec = 0.0
+        self.connects = 0
+        self.connect_bands = [0] * n
+        self.first_row = [0] * n
+        self.rows = 0
+
+    def object(self, clock):
+        """An object's first read, once it has ended: counted only when a read was begun."""
+        if clock is None or not clock.begun:
+            return
+        fb = clock.first_byte if clock.first_byte is not None else clock.wait
+        with self.lock:
+            self.reads += 1
+            self.first_byte[_band(fb)] += 1
+            self.bytes += clock.bytes
+            self.flow += clock.flow
+            self.wait += clock.wait
+            self.work += max(0.0, clock.busy - clock.wait)
+            if clock.table:
+                self.first_row[_band(clock.first_row if clock.first_row is not None else fb)] += 1
+                self.rows += clock.rows
+
+    def connect(self, seconds):
+        with self.lock:
+            self.connects += 1
+            self.connect_bands[_band(seconds)] += 1
+
+    def throttle(self, seconds):
+        """A call the source throttled, and the seconds waited for it (an HTTP type: none is read yet)."""
+        with self.lock:
+            self.throttled += 1
+            self.throttled_sec += max(0.0, seconds)
+
+    def doc(self):
+        with self.lock:
+            d = {"reads": self.reads, "first_byte_ms": list(self.first_byte), "bytes": self.bytes,
+                 "flow_seconds": round(self.flow, 3), "wait_seconds": round(self.wait, 3), "work_seconds": round(self.work, 3),
+                 "throttled": self.throttled, "throttled_seconds": round(self.throttled_sec, 3),
+                 "connects": self.connects, "connect_ms": list(self.connect_bands)}
+            if self.table:
+                d["first_row_ms"] = list(self.first_row)
+                d["rows"] = self.rows
+            return d
+
+    def line(self):
+        """The queue's end line's fields: the bands as eleven counts joined by '/'."""
+        d = self.doc()
+        return dict((k, "/".join(str(x) for x in v) if isinstance(v, list) else v) for k, v in d.items())
+
+
 class Scope(object):
     """What every object of one queue shares: the settings, the run, whether to write working files,
     the stop, the fingerprint lookup, the temporary-disk budget. Safe to use from the reading threads."""
 
-    def __init__(self, settings, run_id, write, full, stop_event, lookup=None, budget=None, on_bytes=None, touch=None):
+    def __init__(self, settings, run_id, write, full, stop_event, lookup=None, budget=None, on_bytes=None, touch=None, source=None):
         self.settings = settings
         self.run_id = run_id
         self.write = write                  # the run has a classify stage: working files are written
@@ -1358,27 +1550,146 @@ class Scope(object):
         self.on_bytes = on_bytes
         self.touch = touch
         self.spool_dir = os.path.join(settings.scan_tmp, settings.service)
+        self._ways = collections.Counter()  # which way each delimited file and workbook was read, and why one went back
+        self._ways_lock = threading.Lock()
+        self.source = source if source is not None else SourceMeter()
+
+    def note(self, key):
+        """A count for the queue's summary and its log line: a fixed name, never a value of the object."""
+        with self._ways_lock:
+            self._ways[key] += 1
+
+    def ways(self):
+        with self._ways_lock:
+            return dict(self._ways)
 
     def run_dir(self):
         return os.path.join(self.settings.work_dir, str(self.run_id))
 
 
-class ReadCtx(object):
-    """One object being read, at one level of nesting. Children share the object's parts, its refs,
-    its working files and its archive total."""
+class Progress(object):
+    """How far a reader is inside one object in hand, for the renewal's in_hand (note 2026-49-163 §3.2, kinds of
+    note 2026-49-169 §5). Written by the reading thread, read at each renewal: numbers only, never a name or a value.
+    kind is what the object is doing now: fingerprint (the first pass over its bytes), then its reader's kind."""
 
-    def __init__(self, scope, location_id, depth=1, parent_ref=None, shared=None):
+    KINDS = ("fingerprint", "archive", "workbook", "document", "pdf", "file", "table")
+
+    def __init__(self, location_id, size=None):
+        self.location_id = location_id
+        self.t0 = time.monotonic()
+        self.size = size
+        self.kind = "fingerprint"
+        self.entries_done = None
+        self.entries_total = None
+        self.bytes_done = None
+        self.bytes_total = size
+        self.entries_estimate = None
+        self.hashed = 0
+        self.announced = False
+        self._base = 0.0            # bytes of members already read (each pass at its weight)
+        self._fh = None             # the handle being read now, and its size and weight
+        self._fh_size = None
+        self._fh_weight = 1.0
+
+    def begin(self, kind, entries_total=None, bytes_total=None, entries=True, count_bytes=True):
+        """The reader's own pass starts: its kind, and what it knows it holds."""
+        self.kind = kind
+        self.entries_done = 0 if entries else None
+        self.entries_total = entries_total if entries else None
+        self.bytes_total = bytes_total if count_bytes else None
+        self.bytes_done = 0 if count_bytes else None
+        self._base = 0.0
+        self._fh = None
+
+    def hashing(self, n):
+        self.hashed += n
+
+    def reading(self, fh, size=None, weight=1.0):
+        """The handle a reader reads from now: how far it has read is its position."""
+        self._fh, self._fh_size, self._fh_weight = fh, size, weight
+
+    def member_end(self, size, weight=1.0):
+        """A member of a container read through at this weight (a sheet's XML is read twice, each pass half)."""
+        self._base += (size or 0) * weight
+        self._fh = None
+
+    def add_entries(self, n):
+        if self.entries_total is not None:
+            self.entries_total += n
+
+    def add_bytes_total(self, n):
+        if self.bytes_total is not None:
+            self.bytes_total += n
+
+    def entry(self):
+        if self.entries_done is not None:
+            self.entries_done += 1
+
+    def add_bytes(self, n):
+        if self.bytes_done is not None:
+            self.bytes_done += n
+
+    def _position(self):
+        fh = self._fh
+        if fh is None:
+            return 0
+        try:
+            pos = fh.tell()
+        except Exception:
+            return 0
+        if self._fh_size is not None:
+            pos = min(pos, self._fh_size)
+        return pos * self._fh_weight
+
+    def snapshot(self):
+        if self.kind == "fingerprint":
+            entry = {"location_id": self.location_id, "kind": "fingerprint", "entries_done": None, "entries_total": None,
+                     "bytes_done": int(self.hashed), "bytes_total": self.size}
+            return entry
+        done = self.bytes_done
+        if done is not None:
+            done = int(done + self._base + self._position())
+            if self.bytes_total is not None:
+                done = min(done, int(self.bytes_total))
+        total = int(self.bytes_total) if self.bytes_total is not None else None
+        entry = {"location_id": self.location_id, "kind": self.kind, "entries_done": self.entries_done,
+                 "entries_total": self.entries_total, "bytes_done": done, "bytes_total": total}
+        if self.kind == "table":
+            entry["entries_estimate"] = self.entries_estimate
+        return entry
+
+
+class ReadCtx(object):
+    """One object being read, at one level of nesting. Children share the object's contained objects (parts),
+    its refs, its working files, its archive total and its progress. The parts list is read by the hand-in while
+    the reader adds to it (note 2026-49-169 §2): a lock guards it, and a part is handed in once it is ready, in
+    listing order, each parent before what it contains."""
+
+    def __init__(self, scope, location_id, depth=1, parent_ref=None, shared=None, progress=None, clock=None):
         self.scope = scope
         self.settings = scope.settings
         self.budget = scope.budget
         self.location_id = location_id
         self.depth = depth
         self.parent_ref = parent_ref
-        self.shared = shared if shared is not None else {"parts": [], "next_ref": 0, "written": [], "expanded": 0}
+        self.part = None            # the part this level reads (None for the object itself)
+        self.shared = shared if shared is not None else {"parts": [], "next_ref": 0, "written": [], "expanded": 0,
+                                                         "lock": threading.Lock(), "cursor": 0, "cancel": False,
+                                                         "progress": progress, "content": None, "count": 0,
+                                                         "clock": clock}
+
+    @property
+    def source_clock(self):
+        """The object's first read from its source, timed (note 2026-49-210 §3.1); None where nothing measures it."""
+        return self.shared.get("clock")
 
     @property
     def parts(self):
         return self.shared["parts"]
+
+    @property
+    def progress(self):
+        return self.shared.get("progress")
 
     def child(self, ref):
         return ReadCtx(self.scope, self.location_id, self.depth + 1, ref, self.shared)
@@ -1388,17 +1699,76 @@ class ReadCtx(object):
         return str(self.shared["next_ref"])
 
     def check(self):
-        if self.scope.stop.is_set():
+        if self.scope.stop.is_set() or self.shared.get("cancel"):
             raise Stopped()
 
     def add_expanded(self, n):
         self.shared["expanded"] += n
+        prog = self.progress
+        if prog is not None and prog.kind in ("archive", "document"):
+            prog.add_bytes(n)
         if self.shared["expanded"] > self.settings.archive_max_mb * _MB:
             raise ScanFail("archive_too_large", whole_archive=True, limit_mb=self.settings.archive_max_mb)
 
     def add_bytes_read(self, n):
         if self.scope.on_bytes is not None:
             self.scope.on_bytes(n)
+        prog = self.progress
+        if prog is not None and self.depth == 1:
+            prog.hashing(n)
+
+    # -- the parts list, shared with the hand-in
+    def list_part(self, part):
+        """A part is listed when its reading starts, so what it contains follows it. The listing holds every
+        contained object the database will hold for this object, at every depth: past the database's cap of
+        OBJECT_PARTS_MAX the object fails, and reading stops (note 2026-49-210 §3.2)."""
+        with self.shared["lock"]:
+            if len(self.parts) >= OBJECT_PARTS_MAX:
+                raise ScanFail("object_too_many_contained", whole_archive=True, limit=OBJECT_PARTS_MAX)
+            self.parts.append(part)
+            return len(self.parts) - 1
+
+    def part_ready(self, part):
+        """The part's own fields are final and its reading has ended: it can be handed in. A ZIP inside and a
+        workbook inside are ready only once their last entry or sheet is read (note 2026-49-185 §3.1), so what they
+        contain waits behind them in the listing."""
+        with self.shared["lock"]:
+            part["_ready"] = True
+        if self.progress is not None:
+            self.progress.entry()
+
+    def take_ready(self):
+        """From the hand-in: the parts ready since the last take, in listing order up to the first not ready, as
+        elements. Their working files are the database's from now on: a later failure leaves them alone."""
+        with self.shared["lock"]:
+            start = self.shared["cursor"]
+            end = start
+            parts = self.parts
+            while end < len(parts) and parts[end].get("_ready"):
+                end += 1
+            if end == start:
+                return []
+            taken = [part_element(p) for p in parts[start:end]]
+            refs = set(p["ref"] for p in parts[start:end])
+            self.shared["written"] = [(r, path) for r, path in self.shared["written"] if r not in refs]
+            for i in range(start, end):
+                parts[i] = None             # handed in: nothing of it is held any more but its place in the listing
+            self.shared["cursor"] = end
+            return taken
+
+    def take_rest(self):
+        """At the object's end, from the queue: every part not handed in yet, as elements."""
+        with self.shared["lock"]:
+            start = self.shared["cursor"]
+            parts = self.parts
+            taken = [part_element(p) for p in parts[start:]]
+            for i in range(start, len(parts)):
+                parts[i] = None
+            self.shared["cursor"] = len(parts)
+            return taken
+
+    def handed(self):
+        return self.shared["cursor"]
 
     def new_spool_file(self):
         os.makedirs(self.scope.spool_dir, exist_ok=True)
@@ -1413,18 +1783,21 @@ class ReadCtx(object):
 
     def forget_written(self, refs):
         """Removes the working files of the parts named (a failed archive's descendants)."""
-        keep = []
-        for ref, path in self.shared["written"]:
-            if ref in refs:
-                remove_tree(path)
-            else:
-                keep.append((ref, path))
-        self.shared["written"] = keep
+        keep, gone = [], []
+        with self.shared["lock"]:
+            for ref, path in self.shared["written"]:
+                (gone if ref in refs else keep).append((ref, path))
+            self.shared["written"] = keep
+        for _ref, path in gone:
+            remove_tree(path)
 
     def discard_from(self, index):
-        """Drops parts from index on (the descendants of a part that failed), and their working files."""
-        gone = self.parts[index:]
-        del self.parts[index:]
+        """Drops parts from index on (the descendants of a part that failed), and their working files. What was
+        handed in already stays: it is the database's."""
+        with self.shared["lock"]:
+            index = max(index, self.shared["cursor"])
+            gone = self.parts[index:]
+            del self.parts[index:]
         refs = set(p["ref"] for p in gone)
         if refs:
             self.forget_written(refs)
@@ -1468,6 +1841,9 @@ class NullSink(object):
     def add_row(self, values, row_id=None, other=None):
         self.rows += 1
 
+    def add_arrays(self, arrays, rownums, row_chars, other=None):
+        self.rows += len(rownums)
+
     def finish(self):
         return None
 
@@ -1505,6 +1881,8 @@ class Sink(object):
         self._buf_chars = 0
         self._opened = False
         self._key_pre = None
+        self._w = None              # add_arrays: the part's writer, kept open while the part fills
+        self._w_rows = 0
 
     def _key(self, row_id, other):
         """The row's ds_key, as json.dumps(..., ensure_ascii=False, separators=(",", ":")) writes it; the part that is the same on
@@ -1541,6 +1919,56 @@ class Sink(object):
         if len(self._keys) >= TABLE_PART_ROWS or self._buf_chars >= TEXT_PART_CHARS:
             self._flush()
 
+    def add_arrays(self, arrays, rownums, row_chars, other=None):
+        """A block of rows as columns (note 2026-49-180): pyarrow string arrays, one per column, each row's number and
+        its characters as int64 arrays. The parts are cut where add_row would cut them, after the row that brings a
+        part to TABLE_PART_ROWS rows or TEXT_PART_CHARS characters, and each part is written by one writer kept
+        open while it fills, a row group for each block it holds."""
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        n = len(rownums)
+        if n == 0:
+            return
+        self._key(1, other)                     # the parts of the key every row shares
+        pre0, pre1 = self._key_pre
+        tail = pre1 + (',"other":' + _KEY_DUMPS(other) if other else "") + "}"
+        keys = pc.binary_join_element_wise(pa.scalar(pre0), pc.cast(rownums, pa.string()), pa.scalar(tail), "")
+        start = 0
+        while start < n:
+            cum = pc.add(pc.cumulative_sum(row_chars.slice(start)), self._buf_chars)
+            k_chars = pc.index(pc.greater_equal(cum, TEXT_PART_CHARS), True).as_py()
+            need = TABLE_PART_ROWS - self._w_rows
+            k = need - 1 if k_chars < 0 else min(need - 1, k_chars)
+            end = n if k >= n - start else start + k + 1
+            self._write_block([a.slice(start, end - start) for a in arrays] + [keys.slice(start, end - start)])
+            self._w_rows += end - start
+            self._buf_chars = int(cum[end - start - 1].as_py())
+            if k < n - start:
+                self._close_part()
+            start = end
+        self.rows += n
+        self.chars += int(pc.sum(row_chars).as_py() or 0)
+
+    def _write_block(self, arrays):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        if not self._opened:
+            os.makedirs(self.tmp, exist_ok=True)
+            self._opened = True
+        schema = pa.schema([(name, pa.string()) for name in list(self.columns) + ["ds_key"]])
+        if self._w is None:
+            path = os.path.join(self.tmp, "part-%05d.parquet" % self.parts)
+            self._w = pq.ParquetWriter(path, schema, compression="snappy", use_dictionary=False, write_statistics=False)
+        self._w.write_table(pa.Table.from_arrays(arrays, schema=schema))
+
+    def _close_part(self):
+        if self._w is not None:
+            self._w.close()
+            self._w = None
+            self.parts += 1
+        self._w_rows = 0
+        self._buf_chars = 0
+
     def _flush(self):
         if not self._keys:
             return
@@ -1566,16 +1994,24 @@ class Sink(object):
     def finish(self):
         """Renames the files into place: the extract, or None when nothing was extracted."""
         self._flush()
+        self._close_part()
         if not self._opened or self.rows == 0:
             self.abort()
             return None
         remove_tree(self.final)
         os.rename(self.tmp, self.final)
         self.bytes_out = tree_bytes(self.final)
-        self.ctx.shared["written"].append((self.ref, self.final))
+        with self.ctx.shared["lock"]:
+            self.ctx.shared["written"].append((self.ref, self.final))
         return {"path": self.rel, "shape": self.shape, "parts": self.parts, "rows": self.rows}
 
     def abort(self):
+        if self._w is not None:
+            try:
+                self._w.close()
+            except Exception:
+                pass
+            self._w = None
         if self._opened:
             remove_tree(self.tmp)
             self._opened = False
@@ -1834,9 +2270,10 @@ def _columns_json(columns, dtypes):
     return [{"name": columns[i], "pos": i, "dtype": dtypes[i]} for i in range(len(columns))]
 
 
-def sheet_part(ctx, name, position, prescan, emit):
-    """One sheet of a workbook as a part: is_asset false, part_type sheet, no bytes of its own. A sheet
-    without data isn't a part; it is listed in the workbook's meta."""
+def sheet_part(ctx, name, position, prescan, emit, size=None):
+    """One sheet of a workbook as a part: is_asset false, part_type sheet, no content of its own; an xlsx sheet's
+    bytes are its unpacked size (note 2026-49-170 §3). A sheet without data isn't a part; it is listed in the
+    workbook's meta."""
     safe = (pg_safe_str(str(name)) or ("Sheet %d" % position))[:PART_NAME_MAX]
     entry = {"name": safe, "position": position}
     try:
@@ -1851,15 +2288,20 @@ def sheet_part(ctx, name, position, prescan, emit):
         entry["error"] = type(e).__name__
     if data_rows == 0:
         entry.update(status="empty", rows=0)
+        if ctx.progress is not None:
+            ctx.progress.entry()
         return entry
     ref = ctx.next_ref()
     part = {"ref": ref, "parent_ref": ctx.parent_ref, "inner_path": safe, "name": safe, "is_asset": False, "part_type": "sheet",
             "content": None}
-    ctx.parts.append(part)
+    if size is not None:
+        part["bytes"] = size
+    ctx.list_part(part)
     entry["ref"] = ref
     if data_rows is None:
         part.update(outcome="failed", bytes_out=0, **_reason_fields(reason("object_unreadable", reason=entry["error"])))
         entry["status"] = "error"
+        ctx.part_ready(part)
         return entry
     try:
         sink, columns, verdict, dtypes = emit(ref, max_width)
@@ -1878,6 +2320,7 @@ def sheet_part(ctx, name, position, prescan, emit):
     except Exception as e:
         part.update(outcome="failed", bytes_out=0, **_reason_fields(reason("object_unreadable", reason=type(e).__name__)))
         entry["status"] = "error"
+    ctx.part_ready(part)
     return entry
 
 
@@ -2066,9 +2509,13 @@ def _xl_render_cell(cell, shared, date_xf, date1904):
     return raw, _T_NUM
 
 
-def _xl_typed_rows(zf, target, shared, date_xf, date1904):
+def _xl_typed_rows(zf, target, shared, date_xf, date1904, watch=None, size=None):
+    """A sheet's rows. watch: the workbook's Progress; every sheet is read twice (its width and header, then its
+    extract), so each pass counts half its unpacked size (note 2026-49-163 §5)."""
     seq_row = 0
     with zf.open(target) as fh:
+        if watch is not None:
+            watch.reading(fh, size, 0.5)
         for _name, row in _xl_iterparse(fh, {"row"}):
             r_attr = _xl_attr(row, "r")
             seq_row = int(r_attr) if r_attr else seq_row + 1
@@ -2091,6 +2538,8 @@ def _xl_typed_rows(zf, target, shared, date_xf, date1904):
                 out.pop()
             if out:
                 yield seq_row, out
+    if watch is not None:
+        watch.member_end(size, 0.5)
 
 
 def _prescan(make_rows, ctx):
@@ -2113,6 +2562,19 @@ def _workbook_result(ctx, sheet_list, meta_extra=None):
 
 
 def read_xlsx(src, ctx, ti):
+    """A workbook's sheets by ds_rows, the compiled walk (note 2026-49-180 §3), when it is there and on; otherwise,
+    and for a workbook it can't read exactly as the present walk reads it, the present walk."""
+    if ctx.settings.compiled_walk and ds_rows_module() is not None:
+        try:
+            res = read_xlsx_compiled(src, ctx, ti)
+            ctx.scope.note("workbooks_compiled")
+            return res
+        except HandBack as hb:
+            ctx.scope.note("workbooks_back_" + hb.code)
+    return _read_xlsx_python(src, ctx, ti)
+
+
+def _read_xlsx_python(src, ctx, ti):
     with src.open() as fh:
         zf = zipfile.ZipFile(fh)
         sheets, date1904 = _xl_sheets(zf)
@@ -2122,20 +2584,224 @@ def read_xlsx(src, ctx, ti):
         except SheetLimit as e:
             raise ScanFail("object_unreadable", reason=str(e))
         sheet_list = []
+        sizes = [_member_size(zf, sh["target"]) for sh in sheets]
+        prog = ctx.progress
+        watch = None
+        if prog is not None and ctx.depth == 1:
+            prog.begin("workbook", entries_total=len(sheets), bytes_total=sum(sizes))
+            watch = prog
+        elif prog is not None:
+            prog.add_entries(len(sheets))
         for i, sh in enumerate(sheets):
             ctx.check()
 
-            def make_rows(sh=sh):
-                return _xl_typed_rows(zf, sh["target"], shared, date_xf, date1904)
+            def make_rows(sh=sh, size=sizes[i]):
+                return _xl_typed_rows(zf, sh["target"], shared, date_xf, date1904, watch=watch, size=size)
 
             entry = sheet_part(ctx, sh["name"], i + 1, lambda mk=make_rows: _prescan(mk, ctx),
-                               lambda ref, w, mk=make_rows, nm=sh["name"]: emit_rowshape(mk, nm, ctx, ref, w))
+                               lambda ref, w, mk=make_rows, nm=sh["name"]: emit_rowshape(mk, nm, ctx, ref, w), size=sizes[i])
+            if watch is not None and entry.get("status") in ("empty", "error"):
+                watch.member_end(sizes[i], 0.5)         # no second pass for an empty sheet or one that failed
             sheet_list.append(entry)
         try:
             props = office_properties(zf)
         except Exception:
             props = {}
         return _workbook_result(ctx, sheet_list, props)
+
+
+# ---------------------------------------------------------------------------
+# 6.3a xlsx by ds_rows, the compiled walk (note 2026-49-180 §3)
+#   Python's zipfile finds each member as ZipFile.open would, with the same checks; ds_rows inflates it, checks it as
+#   lxml would and walks it in steps. Every sheet's first walk comes before anything is listed, so a workbook the
+#   library refuses (RowsError) goes back to the present walk whole, and the present walk gives what it gives today.
+#   Each step is a few thousand rows: a stop is obeyed between them, and in_hand's counts move.
+# ---------------------------------------------------------------------------
+_DS_ROWS = []                       # [module or None], found once
+SHEET_STEP_ROWS = 20000             # rows a first-walk step takes before scan looks for a stop
+SHEET_PART_ROWS = 16384             # rows the second walk gives at a time, and ...
+SHEET_PART_CHARS = 16 * _MB         # ... at most this many characters
+SHARED_STEP = 20000                 # shared strings read before scan looks for a stop
+
+
+_DS_ROWS_NAMES = ("__version__", "Workbook", "RowsError")
+
+
+def ds_rows_module():
+    """ds_rows when the image has it (linux/amd64), else None: the present walk reads every workbook. A module of that
+    name without the library's own names is not it (the crate's source folder beside ds_scan.py imports as an empty
+    namespace package where the wheel isn't installed): not installed."""
+    if not _DS_ROWS:
+        try:
+            import ds_rows
+            if not all(hasattr(ds_rows, n) for n in _DS_ROWS_NAMES):
+                ds_rows = None
+            _DS_ROWS.append(ds_rows)
+        except Exception:
+            _DS_ROWS.append(None)
+    return _DS_ROWS[0]
+
+
+class _Inflated(object):
+    """For Progress: how far a member's walk is, as the handle's tell() would say; set by the reading thread between steps."""
+
+    def __init__(self):
+        self.n = 0
+
+    def tell(self):
+        return self.n
+
+
+def _xl_member(zf, fh, name):
+    """Where a member's bytes are, found as ZipFile.open finds them, with its checks: (data offset, compressed size,
+    size, method, crc). HandBack for anything ZipFile.open would refuse, or that the library doesn't inflate."""
+    import struct
+    try:
+        info = zf.getinfo(name)
+    except KeyError:
+        raise HandBack("member")
+    if info.flag_bits & 0x61 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise HandBack("member")
+    try:
+        fh.seek(info.header_offset)
+        head = fh.read(30)
+        if len(head) != 30 or head[:4] != b"PK\x03\x04":
+            raise HandBack("member")
+        flags, = struct.unpack("<H", head[6:8])
+        n_name, n_extra = struct.unpack("<HH", head[26:30])
+        raw = fh.read(n_name)
+        fname = raw.decode("utf-8") if flags & 0x800 else raw.decode(zf.metadata_encoding or "cp437")
+    except (OSError, UnicodeDecodeError, struct.error):
+        raise HandBack("member")
+    if fname != info.orig_filename:
+        raise HandBack("member")
+    offset = info.header_offset + 30 + n_name + n_extra
+    end = getattr(info, "_end_offset", None)
+    if end is not None and offset + info.compress_size > end:
+        raise HandBack("member")
+    return (offset, info.compress_size, info.file_size, info.compress_type, info.CRC)
+
+
+def _rows_error(e):
+    return HandBack("rows_" + (str(e.args[0]) if e.args else "error"))
+
+
+def read_xlsx_compiled(src, ctx, ti):
+    rows_lib = ds_rows_module()
+    with src.open() as fh:
+        zf = zipfile.ZipFile(fh)
+        sheets, date1904 = _xl_sheets(zf)
+        date_xf = _xl_date_styles(zf)
+        names = set(zf.namelist())
+        shared_m = _xl_member(zf, fh, "xl/sharedStrings.xml") if "xl/sharedStrings.xml" in names else None
+        members = [_xl_member(zf, fh, sh["target"]) for sh in sheets]
+        sizes = [_member_size(zf, sh["target"]) for sh in sheets]
+        try:
+            if src.data is None:
+                fd = os.dup(fh.fileno())        # the library's own descriptor: read by position, closed by it, never by path
+                wb = rows_lib.Workbook(fd, None, sorted(date_xf), date1904)
+            else:
+                wb = rows_lib.Workbook(None, src.data, sorted(date_xf), date1904)
+            wb.shared_begin(shared_m, _XLSX_SHARED_MAX_ENTRIES, _XLSX_SHARED_MAX_BYTES)
+            while not wb.shared_step(SHARED_STEP):
+                ctx.check()
+        except rows_lib.RowsError as e:
+            if e.args and e.args[0] == "shared_limit":
+                raise ScanFail("object_unreadable", reason="shared strings exceed the limit")
+            raise _rows_error(e)
+        except OSError:
+            raise HandBack("member")
+        prog = ctx.progress
+        watch = None
+        if prog is not None and ctx.depth == 1:
+            prog.begin("workbook", entries_total=len(sheets), bytes_total=sum(sizes))
+            watch = prog
+        elif prog is not None:
+            prog.add_entries(len(sheets))
+        # every sheet's first walk, before anything is listed
+        first = []
+        for i, m in enumerate(members):
+            pos = _Inflated()
+            if watch is not None:
+                watch.reading(pos, sizes[i], 0.5)
+            try:
+                ps = wb.prescan(m, _XLSX_LOOKAHEAD)
+                while not ps.step(SHEET_STEP_ROWS):
+                    pos.n = ps.inflated
+                    ctx.check()
+                first.append(ps.result())
+            except rows_lib.RowsError as e:
+                raise _rows_error(e)
+            if watch is not None:
+                watch.member_end(sizes[i], 0.5)
+        sheet_list = []
+        for i, sh in enumerate(sheets):
+            ctx.check()
+            n_rows, width, look = first[i]
+            entry = sheet_part(ctx, sh["name"], i + 1, lambda n=n_rows, w=width: (n, w),
+                               lambda ref, w, i=i, nm=sh["name"], look=look: _emit_compiled(wb, members[i], look, nm, ctx, ref, w,
+                                                                                            sizes[i], watch, rows_lib),
+                               size=sizes[i])
+            if watch is not None and entry.get("status") in ("empty", "error"):
+                watch.member_end(sizes[i], 0.5)
+            sheet_list.append(entry)
+        try:
+            props = office_properties(zf)
+        except Exception:
+            props = {}
+        return _workbook_result(ctx, sheet_list, props)
+
+
+def _emit_compiled(wb, member, look, sheet_name, ctx, ref, max_width, size, watch, rows_lib):
+    """emit_rowshape, from the compiled walk: the header decided on the first rows by the same _header_verdict, then
+    the rows a part at a time into the sink, cleaned and typed by the library as clean_text and _xl_render_cell do."""
+    import pyarrow as pa
+    if max_width > _XLSX_COLUMN_CAP:
+        raise SheetLimit("more than %d columns" % _XLSX_COLUMN_CAP)
+    buffer = []
+    for length, cells in look:
+        row = [None] * length
+        for p, v, t in cells:
+            row[p] = (v, t)
+        buffer.append(row)
+    verdict = _header_verdict(buffer, max_width)
+    columns = _column_names(verdict, max_width)
+    skip = 1 if verdict["is_header"] else 0
+    sink = ctx.sink(ref, "rows", "spreadsheet", columns)
+    other = {"data_region": pg_safe_str(str(sheet_name))} if sheet_name is not None else None
+    pos = _Inflated()
+    if watch is not None:
+        watch.reading(pos, size, 0.5)
+    try:
+        rows = wb.rows(member, skip, max_width)
+        while True:
+            ctx.check()
+            part = rows.next_part(SHEET_PART_ROWS, SHEET_PART_CHARS)
+            pos.n = rows.inflated
+            if part is None:
+                break
+            cols, nums, chars, n = part
+            arrays = [pa.StringArray.from_buffers(n, pa.py_buffer(off), pa.py_buffer(data), pa.py_buffer(valid), null_count=nulls)
+                      for off, data, valid, nulls in cols]
+            rownums = pa.Array.from_buffers(pa.int64(), n, [None, pa.py_buffer(nums)])
+            row_chars = pa.Array.from_buffers(pa.int64(), n, [None, pa.py_buffer(chars)])
+            sink.add_arrays(arrays, rownums, row_chars, other)
+        counts = rows.counts()
+    except BaseException:
+        sink.abort()
+        raise
+    if watch is not None:
+        watch.member_end(size, 0.5)
+    dtypes = []
+    for s_, n_, d_, b_, e_ in counts:
+        filled = s_ + n_ + d_ + b_ + e_
+        if filled and (n_ + b_) / filled >= _XLSX_DTYPE_MAJORITY:
+            dtypes.append("number")
+        elif filled and d_ / filled >= _XLSX_DTYPE_MAJORITY:
+            dtypes.append("date")
+        else:
+            dtypes.append("string")
+    return sink, columns, verdict, dtypes
 
 
 # ---------------------------------------------------------------------------
@@ -2187,6 +2853,11 @@ def read_xls(src, ctx, ti):
     try:
         names = book.sheet_names()
         sheet_list = []
+        prog = ctx.progress
+        if prog is not None and ctx.depth == 1:
+            prog.begin("workbook", entries_total=len(names), count_bytes=False)   # the sheets share one stream
+        elif prog is not None:
+            prog.add_entries(len(names))
         for i, nm in enumerate(names):
             ctx.check()
 
@@ -2272,6 +2943,17 @@ def _csv_rows(src, delim):
 
 def read_csv(src, ctx, ti):
     delim = _csv_delimiter(src)
+    if ctx.settings.fast_delimited:
+        try:
+            res = read_delimited_fast(src, ctx, delim)
+            ctx.scope.note("delimited_fast")
+            return res
+        except HandBack as hb:
+            ctx.scope.note("delimited_back_" + hb.code)
+    return _read_csv_python(src, ctx, ti, delim)
+
+
+def _read_csv_python(src, ctx, ti, delim):
     make_rows = _csv_rows(src, delim)
     try:
         data_rows, width = _prescan(make_rows, ctx)
@@ -2292,6 +2974,267 @@ def read_csv(src, ctx, ti):
                                   columns=[{"name": c, "pos": i, "dtype": "string"} for i, c in enumerate(columns)])
     sink, columns, verdict, dtypes = emit_rowshape(make_rows, None, ctx, _sink_ref(ctx), width, obj_type="table", region=False)
     meta = {"delimiter": _DELIMS.get(delim, "other"), "header": verdict["is_header"], "header_failed": verdict["failed"]}
+    return read_result(True, meta=meta, sink=sink, columns=_columns_json(columns, dtypes))
+
+
+# ---------------------------------------------------------------------------
+# 6.5a delimited files by pyarrow (note 2026-49-180 §2): the same results as _read_csv_python, or the file goes back
+#   Read in 8 MB blocks, twice. Pass 1: the checks, the width, the first 100 rows (the header decided by the same
+#   _type_of and _header_verdict). Pass 2: blank cells, clean_text's steps, _type_of's counts and the keys on whole
+#   columns, a block at a time, into parts cut where Sink.add_row cuts them. A file it can't read exactly as the
+#   present way reads it is handed back before a part is written, with a fixed code: uneven_width, encoding,
+#   nul_or_odd_whitespace, newer_unicode, field_limit, columns, empty, reader_error. The reader's own message is never
+#   kept: it quotes the row it stopped on.
+# ---------------------------------------------------------------------------
+FAST_BLOCK_BYTES = 8 * _MB
+# whitespace Python's strip() removes and Arrow's ASCII trim doesn't, and NUL: a file holding any is read the present way
+_FAST_ODD_RE = "[\\x00\\x1c-\\x1f\\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]"
+# clean_text's translate table as one class: every control character but LF and CR (CR is made LF first)
+_FAST_CONTROLS_RE = "[\\x00-\\x09\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x{9f}]"
+# pyarrow's utf8_normalize carries its utf8proc's Unicode (pyarrow 26.0.1: utf8proc 2.12.0, Unicode 18.0.0); clean_text
+# carries Python's (3.13: Unicode 15.1), as ds_rows does. By Unicode's normalization stability the two give the same NFC
+# for any text of characters Unicode 15.1 assigns. They can differ only where a character 15.1 leaves unassigned has, in
+# the newer Unicode, a decomposition or a combining class, or is part of another's decomposition. A file holding one of
+# those goes the present way: newer_unicode (note 2026-49-185 §3.4). The set for the pinned pyarrow, as
+# newer_unicode_ranges(compute=True) finds it (116 characters); for any other pyarrow it is found once, at first need.
+_NEWER_UNICODE_PYARROW = "26.0.1"
+_NEWER_UNICODE_RANGES = (
+    (0x5C8, 0x5C9), (0x897, 0x897), (0x1ACF, 0x1AF0), (0x105C9, 0x105C9), (0x105D2, 0x105D2), (0x105DA, 0x105DA),
+    (0x105E4, 0x105E4), (0x10D69, 0x10D6D), (0x10ECB, 0x10ECF), (0x10EF0, 0x10EFB), (0x11382, 0x11385), (0x1138B,
+    0x1138B), (0x1138E, 0x1138E), (0x11390, 0x11391), (0x113B8, 0x113B8), (0x113BB, 0x113BB), (0x113C2, 0x113C2),
+    (0x113C5, 0x113C5), (0x113C7, 0x113C9), (0x113CE, 0x113D0), (0x1611E, 0x16129), (0x1612F, 0x1612F), (0x16D63,
+    0x16D63), (0x16D67, 0x16D6A), (0x1D127, 0x1D128), (0x1D250, 0x1D252), (0x1D25B, 0x1D25C), (0x1D25F, 0x1D25F),
+    (0x1D280, 0x1D281), (0x1E5EE, 0x1E5EF), (0x1E6E3, 0x1E6E3), (0x1E6E6, 0x1E6E6), (0x1E6EE, 0x1E6EF), (0x1E6F5,
+    0x1E6F5))
+_NEWER_UNICODE = []
+_NEWER_UNICODE_LOCK = threading.Lock()
+
+
+def newer_unicode_ranges(compute=False):
+    """The characters Unicode 15.1 leaves unassigned that pyarrow's NFC doesn't leave alone, as (first, last) ranges:
+    a decomposition (NFD changes it), a combining class (NFD moves it past U+0334, class 1, or U+0345, class 240), or a
+    place in another's decomposition."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    if not compute and pa.__version__ == _NEWER_UNICODE_PYARROW:
+        return _NEWER_UNICODE_RANGES
+    cn = [cp for cp in range(0x110000) if not 0xD800 <= cp <= 0xDFFF and unicodedata.category(chr(cp)) == "Cn"]
+    chars = [chr(cp) for cp in cn]
+    arr = pa.array(chars)
+    nfd = pc.utf8_normalize(arr, form="NFD")
+    low = pa.array(["a" + c + "\u0334" for c in chars])
+    high = pa.array(["a\u0345" + c for c in chars])
+    moved = pc.or_(pc.not_equal(nfd, arr), pc.or_(pc.not_equal(pc.utf8_normalize(low, form="NFD"), low),
+                                                   pc.not_equal(pc.utf8_normalize(high, form="NFD"), high)))
+    found = set()
+    for cp, m, d in zip(cn, moved.to_pylist(), nfd.to_pylist()):
+        if m:
+            found.add(cp)
+            found.update(ord(ch) for ch in d if unicodedata.category(ch) == "Cn")
+    ranges = []
+    for cp in sorted(found):
+        if ranges and ranges[-1][1] == cp - 1:
+            ranges[-1][1] = cp
+        else:
+            ranges.append([cp, cp])
+    return tuple((a, b) for a, b in ranges)
+
+
+def _fast_newer_re():
+    """newer_unicode_ranges() as one RE2 class, or None when there are none."""
+    with _NEWER_UNICODE_LOCK:
+        if not _NEWER_UNICODE:
+            ranges = newer_unicode_ranges()
+            _NEWER_UNICODE.append(("[" + "".join("\\x{%x}" % a if a == b else "\\x{%x}-\\x{%x}" % (a, b) for a, b in ranges)
+                                   + "]") if ranges else None)
+        return _NEWER_UNICODE[0]
+
+
+class HandBack(Exception):
+    """The fast way can't read this object exactly as the present way reads it: it goes the present way."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _fast_first_width(src, delim):
+    """The first record's width, as the csv module counts it: pyarrow is told this many columns, and refuses a row
+    of any other width."""
+    csv.field_size_limit(CSV_FIELD_LIMIT)
+    try:
+        with src.open() as raw:
+            text = io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
+            rec = next(csv.reader(text, delimiter=delim), [])
+    except (UnicodeDecodeError, csv.Error, ValueError):
+        raise HandBack("encoding")
+    return len(rec)
+
+
+def _fast_blocks(src, ctx, delim, ncols):
+    """The file's blocks as text columns, one thread for the reader, an empty cell as "" and never null."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.csv as pacsv
+    names = ["f%d" % i for i in range(ncols)]
+    ro = pacsv.ReadOptions(column_names=names, use_threads=False, block_size=FAST_BLOCK_BYTES)
+    po = pacsv.ParseOptions(delimiter=delim, quote_char='"', double_quote=True, escape_char=False, newlines_in_values=True,
+                            ignore_empty_lines=False)
+    co = pacsv.ConvertOptions(column_types={n: pa.string() for n in names}, strings_can_be_null=False,
+                              quoted_strings_can_be_null=False, check_utf8=True)
+    with src.open() as raw:
+        try:
+            for batch in pacsv.open_csv(raw, read_options=ro, parse_options=po, convert_options=co):
+                ctx.check()
+                if batch.num_columns != ncols:
+                    raise HandBack("uneven_width")
+                yield [pc.fill_null(batch.column(j), "") for j in range(ncols)]
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError) as e:
+            msg = str(e)
+            if "Expected" in msg and "columns" in msg:
+                raise HandBack("uneven_width")
+            if "UTF8" in msg or "UTF-8" in msg or "utf8" in msg:
+                raise HandBack("encoding")
+            raise HandBack("reader_error")
+
+
+def _fast_types(raw, keep, all_ascii):
+    """_type_of's counts for one column's kept cells (s, n, d, b): each test only on the cells the one before didn't
+    take, with _NUM_RE's and _DATE_RE's own patterns. A cell that isn't ASCII is typed by _type_of itself."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    counts = {"s": 0, "n": 0, "d": 0, "b": 0, "e": 0}
+    ascii_ = None if all_ascii else pc.string_is_ascii(raw)
+    sel = keep if all_ascii else pc.and_(keep, ascii_)
+    v = pc.ascii_trim_whitespace(pc.filter(raw, sel))
+    n_all = len(v)
+    num = pc.and_(pc.match_substring_regex(v, _NUM_RE.pattern), pc.match_substring_regex(v, r"\d"))
+    counts["n"] = pc.sum(num).as_py() or 0
+    v = pc.filter(v, pc.invert(num))
+    date = pc.match_substring_regex(v, _DATE_RE.pattern)
+    counts["d"] = pc.sum(date).as_py() or 0
+    v = pc.filter(v, pc.invert(date))
+    counts["b"] = pc.sum(pc.is_in(pc.ascii_lower(v), value_set=pa.array(sorted(_BOOL_VALUES)))).as_py() or 0
+    counts["s"] = n_all - counts["n"] - counts["d"] - counts["b"]
+    if not all_ascii:
+        for value in pc.filter(raw, pc.and_(keep, pc.invert(ascii_))).to_pylist():
+            t = _type_of(value)
+            if t is not None:
+                counts[t[1]] += 1
+    return counts
+
+
+def _fast_clean(col, all_ascii, printable):
+    """clean_text on a whole column. A column of printable ASCII is left as it is, as clean_text leaves such a cell."""
+    import pyarrow.compute as pc
+    if printable:
+        return col
+    s = pc.replace_substring(col, "\r\n", "\n")
+    if not all_ascii:
+        s = pc.if_else(pc.string_is_ascii(s), s, pc.utf8_normalize(s, form="NFC"))
+    s = pc.replace_substring(s, "\r", "\n")
+    return pc.replace_substring_regex(s, _FAST_CONTROLS_RE, " ")
+
+
+def read_delimited_fast(src, ctx, delim):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    head = src.head or b""
+    if src.size == 0:
+        raise HandBack("empty")
+    if head.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")):
+        raise HandBack("encoding")
+    ncols = _fast_first_width(src, delim)
+    if ncols < 1:
+        raise HandBack("empty")
+    if ncols > _XLSX_COLUMN_CAP:
+        raise HandBack("columns")
+    # pass 1: the checks, the width, the first rows with something in them
+    has = [False] * ncols
+    first = []
+    offset = 0
+    for cols in _fast_blocks(src, ctx, delim, ncols):
+        nonblank_any = None
+        for j, c in enumerate(cols):
+            if (pc.max(pc.utf8_length(c)).as_py() or 0) >= CSV_FIELD_LIMIT:
+                raise HandBack("field_limit")
+            if pc.all(pc.ascii_is_printable(c)).as_py() is False:
+                if pc.any(pc.match_substring_regex(c, _FAST_ODD_RE)).as_py():
+                    raise HandBack("nul_or_odd_whitespace")
+                newer = _fast_newer_re()
+                if newer is not None and pc.any(pc.match_substring_regex(c, newer)).as_py():
+                    raise HandBack("newer_unicode")
+            nb = pc.invert(pc.equal(pc.ascii_trim_whitespace(c), ""))
+            if not has[j] and pc.any(nb).as_py():
+                has[j] = True
+            nonblank_any = nb if nonblank_any is None else pc.or_(nonblank_any, nb)
+        if len(first) < _XLSX_LOOKAHEAD and len(cols[0]):
+            idx = pc.indices_nonzero(nonblank_any).slice(0, _XLSX_LOOKAHEAD - len(first))
+            if len(idx):
+                picked = [pc.take(c, idx).to_pylist() for c in cols]
+                for k, i in enumerate(idx.to_pylist()):
+                    first.append((offset + i + 1, [picked[j][k] for j in range(ncols)]))
+        offset += len(cols[0])
+    width = max([j + 1 for j in range(ncols) if has[j]] or [0])
+    if width == 0:
+        raise HandBack("empty")
+    buffer = []
+    for _n, vals in first:
+        out = [(_type_of(vals[j]) if vals[j] != "" else None) for j in range(width)]
+        while out and out[-1] is None:
+            out.pop()
+        buffer.append(out)
+    verdict = _header_verdict(buffer, width)
+    columns = _column_names(verdict, width)
+    meta = {"delimiter": _DELIMS.get(delim, "other"), "header": verdict["is_header"]}
+    if not ctx.scope.write:
+        return no_classify_result(meta=meta, columns=[{"name": c, "pos": i, "dtype": "string"} for i, c in enumerate(columns)])
+    header_rec = first[0][0] if verdict["is_header"] else 0
+    # pass 2: the rows, a block at a time, into parts as they fill
+    sink = ctx.sink(_sink_ref(ctx), "rows", "table", columns)
+    counts = [{"s": 0, "n": 0, "d": 0, "b": 0, "e": 0} for _ in range(width)]
+    offset = 0
+    try:
+        for cols in _fast_blocks(src, ctx, delim, ncols):
+            nb_rows = len(cols[0])
+            blank = [pc.equal(pc.ascii_trim_whitespace(cols[j]), "") for j in range(width)]
+            keep_row = pc.invert(blank[0])
+            for j in range(1, width):
+                keep_row = pc.or_(keep_row, pc.invert(blank[j]))
+            if header_rec and offset < header_rec <= offset + nb_rows:
+                keep_row = pc.and_(keep_row, pc.not_equal(pa.array(range(offset + 1, offset + nb_rows + 1), pa.int64()), header_rec))
+            kept = pc.indices_nonzero(keep_row)
+            rownums = pc.add(pc.cast(kept, pa.int64()), offset + 1)
+            offset += nb_rows
+            if len(kept) == 0:
+                continue
+            cleaned, row_chars = [], None
+            for j in range(width):
+                col = pc.take(cols[j], kept)
+                b = pc.take(blank[j], kept)
+                printable = pc.all(pc.ascii_is_printable(col)).as_py() is not False
+                all_ascii = printable or pc.all(pc.string_is_ascii(col)).as_py() is not False
+                c = _fast_types(col, pc.invert(b), all_ascii)
+                for key in c:
+                    counts[j][key] += c[key]
+                cl = pc.if_else(b, pa.scalar(None, pa.string()), _fast_clean(col, all_ascii, printable))
+                cleaned.append(cl)
+                ln = pc.fill_null(pc.utf8_length(cl), 0)
+                row_chars = ln if row_chars is None else pc.add(row_chars, ln)
+            sink.add_arrays(cleaned, rownums, pc.cast(row_chars, pa.int64()), None)
+    except BaseException:
+        sink.abort()
+        raise
+    dtypes = []
+    for c in counts:
+        filled = c["s"] + c["n"] + c["d"] + c["b"] + c["e"]
+        if filled and (c["n"] + c["b"]) / filled >= _XLSX_DTYPE_MAJORITY:
+            dtypes.append("number")
+        elif filled and c["d"] / filled >= _XLSX_DTYPE_MAJORITY:
+            dtypes.append("date")
+        else:
+            dtypes.append("string")
+    meta["header_failed"] = verdict["failed"]
     return read_result(True, meta=meta, sink=sink, columns=_columns_json(columns, dtypes))
 
 
@@ -2728,9 +3671,14 @@ def read_pdf(src, ctx, ti):
         if not ctx.scope.write:
             return no_classify_result(meta=doc.meta)
         sink = ctx.sink(_sink_ref(ctx), "text", "pdf")
+        prog = ctx.progress if ctx.depth == 1 else None
+        if prog is not None:
+            prog.begin("pdf", entries_total=doc.meta.get("pages"), count_bytes=False)
         try:
             for number, text in doc.pages():
                 ctx.check()
+                if prog is not None:
+                    prog.entry()
                 text = clean_text(text).strip()
                 if text:
                     sink.add_text(text, number, {"data_region": "page %d" % number})
@@ -2775,7 +3723,11 @@ def _para_text(para, t_tag, space_tags, hyphen_tag, lf_tags):
 
 def _iter_paragraphs(zf, name, p_tag, t_tag, space_tags, hyphen_tag, lf_tags, ctx):
     from lxml import etree
+    watch = ctx.progress if ctx.depth == 1 else None
+    size = _member_size(zf, name)
     with zf.open(name) as fh:
+        if watch is not None:
+            watch.reading(fh, size)
         k = 0
         for _ev, el in etree.iterparse(fh, events=("end",), tag=p_tag, huge_tree=True, resolve_entities=False, no_network=True):
             k += 1
@@ -2784,6 +3736,15 @@ def _iter_paragraphs(zf, name, p_tag, t_tag, space_tags, hyphen_tag, lf_tags, ct
             # a paragraph inside another (a text box) ends first and is cleared, so the outer one doesn't repeat it
             yield _para_text(el, t_tag, space_tags, hyphen_tag, lf_tags)
             el.clear()
+    if watch is not None:
+        watch.member_end(size)
+
+
+def _member_size(zf, name):
+    try:
+        return zf.getinfo(name).file_size
+    except KeyError:
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -3085,6 +4046,17 @@ def _embedded_entries(zf):
     return out
 
 
+def _document_begins(ctx, zf, members):
+    """A Word or PowerPoint file's pass (note 2026-49-169 §5): its embedded files are its entries; its bytes, the
+    unpacked XML it reads and its embedded files."""
+    prog = ctx.progress
+    if prog is None or ctx.depth != 1:
+        return
+    embedded = _embedded_entries(zf) if ctx.depth < ctx.settings.archive_max_depth else []
+    total = sum(_member_size(zf, m) for m in members) + sum(i.file_size for i in embedded)
+    prog.begin("document", entries_total=len(embedded) if embedded else None, bytes_total=total, entries=bool(embedded))
+
+
 def _scan_embedded(zf, ctx):
     """The files a document carries inside it, each a part. Not opened past the depth limit."""
     entries = _embedded_entries(zf)
@@ -3092,6 +4064,10 @@ def _scan_embedded(zf, ctx):
         return 0, 0
     if ctx.depth >= ctx.settings.archive_max_depth:
         return 0, len(entries)
+    prog = ctx.progress
+    if prog is not None and ctx.depth > 1:
+        prog.add_entries(len(entries))
+        prog.add_bytes_total(sum(i.file_size for i in entries))
     for info in entries:
         ctx.check()
         scan_part(ctx, lambda info=info: zf.open(info), info.filename.rsplit("/", 1)[-1], info.filename,
@@ -3107,6 +4083,7 @@ def read_docx(src, ctx, ti):
         headers = sorted(n for n in names if re.match(r"^word/header\d*\.xml$", n))
         footers = sorted(n for n in names if re.match(r"^word/footer\d*\.xml$", n))
         sink = ctx.sink(_sink_ref(ctx), "text", "text") if ctx.scope.write else None
+        _document_begins(ctx, zf, (headers + ["word/document.xml"] + footers) if sink is not None else [])
         try:
             if sink is not None:
                 n = 0
@@ -3180,6 +4157,7 @@ def read_pptx(src, ctx, ti):
             slides.setdefault(num, []).append(name)
         meta["slides"] = len(display) or len([n for n in names if re.match(r"^ppt/slides/slide\d+\.xml$", n)])
         sink = ctx.sink(_sink_ref(ctx), "text", "text") if ctx.scope.write else None
+        _document_begins(ctx, zf, [m for num in slides for m in slides[num]] if sink is not None else [])
         try:
             if sink is not None:
                 for num in sorted(slides, key=lambda k: (display.get(k, k), k)):
@@ -3227,8 +4205,15 @@ def read_zip(src, ctx, ti):
             raise ScanFail("object_unreadable", reason="not a readable zip archive")
         if len(infos) > s.archive_max_entries:
             raise ScanFail("archive_too_many_entries", limit=s.archive_max_entries)
-        if sum(i.file_size for i in infos) > s.archive_max_mb * _MB:
+        unpacked = sum(i.file_size for i in infos)
+        if unpacked > s.archive_max_mb * _MB:
             raise ScanFail("archive_too_large", limit_mb=s.archive_max_mb)
+        prog = ctx.progress
+        if prog is not None and ctx.depth == 1:
+            prog.begin("archive", entries_total=len(infos), bytes_total=unpacked)
+        elif prog is not None:
+            prog.add_entries(len(infos))
+            prog.add_bytes_total(unpacked)
         for info in infos:
             ctx.check()
             scan_part(ctx, lambda info=info: zf.open(info), info.filename.rsplit("/", 1)[-1] or info.filename, info.filename,
@@ -3318,21 +4303,37 @@ def _lookup(ctx, sha256):
     return scope.lookup(sha256, ctx)
 
 
-def read_source(src, ctx):
-    """One object's or part's bytes, already fingerprinted: skipped, done unread, or read. Raises ScanFail."""
+# the kind a reader's pass shows in the renewal's in_hand (note 2026-49-169 §5); the readers of the other kinds set
+# theirs themselves, with what they know they hold
+_FILE_KIND_READERS = ("txt", "csv", "json", "xml", "html")
+_ASK = object()
+
+
+def read_source(src, ctx, known=_ASK):
+    """One object's or part's bytes, already fingerprinted: skipped, done unread, or read. Raises ScanFail.
+    known: the installation's answer for the object itself when it was looked up beforehand, with others."""
     ti = identify(src)
     content = {"sha256": src.sha256, "bytes": src.size, "type": ti.type}
     if ti.encrypted:
         raise ScanFail("object_encrypted")
-    if skip_known(_lookup(ctx, src.sha256), ti, ctx.scope.write):
+    if known is _ASK:
+        known = _lookup(ctx, src.sha256)
+    if skip_known(known, ti, ctx.scope.write):
         return {"outcome": "skipped", "content": content}
     out = {"outcome": "done", "content": content}
     if ti.reader is None:
         out.update(bytes_out=0, read={"extracted": False, "why": ti.why, "scan_version": VERSION}, meta={}, rows=None, chars=None,
                    columns=None, extract=None)
         return out
-    if TYPE_GROUPS.get(ti.type, ti.type) in CONTAINER_TYPES and ctx.depth > ctx.settings.archive_max_depth:
+    group = TYPE_GROUPS.get(ti.type, ti.type)
+    if group in CONTAINER_TYPES and ctx.depth > ctx.settings.archive_max_depth:
         raise ScanFail("archive_too_deep", limit=ctx.settings.archive_max_depth)
+    if ctx.depth == 1:
+        ctx.shared["content"] = content            # what each piece of it carries (note 2026-49-169 §2)
+        prog = ctx.progress
+        if prog is not None and group in _FILE_KIND_READERS:
+            prog.begin("file", bytes_total=src.size, entries=False)
+            src.watch = prog
     res = ti.reader(src, ctx, ti)
     out.update(_done_fields(res))
     return out
@@ -3348,9 +4349,11 @@ def scan_part(ctx, open_fn, name, inner_path, declared=None, compressed=None, en
     clean_name = pg_safe_str(name or "") or clean_inner.rsplit("/", 1)[-1] or ref
     part = {"ref": ref, "parent_ref": ctx.parent_ref, "inner_path": clean_inner[:INNER_PATH_MAX], "name": clean_name[:PART_NAME_MAX], "is_asset": True,
             "part_type": part_type or "entry"}
-    index = len(ctx.parts)
-    ctx.parts.append(part)
+    if declared is not None:
+        part["bytes"] = declared            # what the listing gave: sent if it fails (note 2026-49-170 §3)
+    index = ctx.list_part(part)
     child = ctx.child(ref)
+    child.part = part
     src = None
     try:
         if encrypted:
@@ -3362,25 +4365,33 @@ def scan_part(ctx, open_fn, name, inner_path, declared=None, compressed=None, en
             raise ScanFail("archive_ratio_exceeded", limit=s.archive_max_ratio)
         with open_fn() as fh:
             src = spool_stream(fh.read, clean_name, child, declared=declared, compressed=compressed, archive_entry=True)
-        part.update(read_source(src, child))
+        fields = read_source(src, child)
+        part.update(fields)
     except Stopped:
         raise
     except ScanFail as e:
         if e.whole_archive:
             raise
-        ctx.discard_from(index + 1)
-        part.update(failed_from(e))
+        _part_failed(ctx, part, index, failed_from(e))
     except MemoryError:
         raise
     except Exception as e:
-        ctx.discard_from(index + 1)
-        part.update(failed_from(e))
-        if part["code"] == "unexpected":
+        f = failed_from(e)
+        _part_failed(ctx, part, index, f)
+        if f["code"] == "unexpected":
             log.warning(kv("part_unexpected", location_id=ctx.location_id, ref=ref, error=where(e)[0], where=where(e)[1]))
     finally:
         if src is not None:
             src.cleanup()
+    ctx.part_ready(part)
     return part
+
+
+def _part_failed(ctx, part, index, fields):
+    """A part fails alone, and what it contains goes with it. Nothing it contains was handed in: a part is ready only
+    once its reading has ended, and what it contains comes after it in the listing (note 2026-49-185 §3.1)."""
+    ctx.discard_from(index + 1)
+    part.update(fields)
 
 
 # ---------------------------------------------------------------------------
@@ -3405,6 +4416,8 @@ def _shape(fields):
 def part_element(part):
     e = {k: part.get(k) for k in _PART_KEYS}
     e.update(_shape(part))
+    if part.get("bytes") is not None and e.get("content") is None and e.get("outcome") in ("done", "failed"):
+        e["bytes"] = int(part["bytes"])       # a sheet's unpacked size; a failed contained object's listed size
     return e
 
 
@@ -3461,76 +4474,144 @@ def _fd_path(fd, fallback):
     return p if os.path.exists(p) else os.fsdecode(fallback)
 
 
-def scan_file_object(obj, scope, root_real):
-    """One file: (element, None) when handed in, None when a stop left it unread."""
-    loc = obj["location_id"]
-    ctx = ReadCtx(scope, loc)
+class Fingerprinted(object):
+    """A file whose fingerprint has been taken, held open until it is read: what the first pass found."""
+    __slots__ = ("fd", "st", "real", "sha", "n", "head", "noatime", "name")
+
+    def __init__(self, fd, st, real, sha, n, head, noatime, name):
+        self.fd, self.st, self.real, self.sha, self.n, self.head, self.noatime, self.name = fd, st, real, sha, n, head, noatime, name
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+def fingerprint_file(obj, ctx, root_real):
+    """The first pass over a file under the data source's root: open it and take its SHA-256 in place. Returns a
+    Fingerprinted, or the fields of a failure. Raises Stopped. Its known-content lookup goes with others' (note
+    2026-49-117, ruling 3), then read_file reads it."""
     fd = None
+    clock = ctx.source_clock
+    t_begin = time.perf_counter()
     try:
+        rel = _object_relpath(obj)
+        root_b = os.fsencode(root_real).rstrip(b"/") or b"/"
+        real = os.path.realpath(os.path.join(root_b, rel))
+        if not (real.startswith(root_b + b"/") or (root_b == b"/" and real != b"/")):
+            raise ScanFail("path_outside_root")
+        t_open = time.perf_counter()
+        if clock is not None:
+            clock.begun = True
         try:
-            rel = _object_relpath(obj)
-            root_b = os.fsencode(root_real).rstrip(b"/") or b"/"
-            real = os.path.realpath(os.path.join(root_b, rel))
-            if not (real.startswith(root_b + b"/") or (root_b == b"/" and real != b"/")):
-                raise ScanFail("path_outside_root")
             try:
                 fd, noatime = open_customer_fd(real)
-            except FileNotFoundError:
-                raise ScanFail("object_gone")
-            except NotADirectoryError:
-                raise ScanFail("object_gone")
-            except PermissionError:
-                raise ScanFail("object_unreadable", reason="permission denied")
-            except IsADirectoryError:
-                raise ScanFail("object_unreadable", reason="not a file")
-            except OSError as e:
-                if e.errno == 40:           # ELOOP: a link swapped in after the path was resolved
-                    raise ScanFail("path_outside_root")
-                raise ScanFail("object_unreadable", reason="the file couldn't be opened (%s)" % (errno_name(e.errno)))
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ScanFail("object_unreadable", reason="not a regular file")
-            if st.st_size > scope.settings.object_max_mb * _MB:
-                raise ScanFail("object_too_large", limit_mb=scope.settings.object_max_mb)
-            fobj = os.fdopen(os.dup(fd), "rb", buffering=0)
-            try:
-                sha, n, head = hash_in_place(fobj, ctx)
             finally:
-                fobj.close()
-            if n != st.st_size or not _same_file(st, os.fstat(fd)):
-                raise ScanFail("object_changed")
-            name = str(obj.get("name") or "") or os.fsdecode(os.path.basename(rel))
-            src = Source(name, path=_fd_path(fd, real), size=n, sha256=sha, head=head, noatime=noatime)
-            fields = read_source(src, ctx)
-            if not _same_file(st, os.fstat(fd)):
-                raise ScanFail("object_changed")
-        except Stopped:
-            raise
-        except ScanFail as e:
-            ctx.discard_from(0)
-            ctx.forget_all()
-            return object_element(loc, failed_from(e))
-        except MemoryError:
-            raise
-        except Exception as e:
-            ctx.discard_from(0)
-            ctx.forget_all()
-            f = failed_from(e)
-            if f["code"] == "unexpected":
-                log.warning(kv("object_unexpected", location_id=loc, error=where(e)[0], where=where(e)[1]))
-            return object_element(loc, f)
-        if fields["outcome"] != "done":
-            ctx.forget_all()
-        return object_element(loc, fields, ctx.parts)
+                if clock is not None:
+                    clock.wait += time.perf_counter() - t_open
+        except FileNotFoundError:
+            raise ScanFail("object_gone")
+        except NotADirectoryError:
+            raise ScanFail("object_gone")
+        except PermissionError:
+            raise ScanFail("object_unreadable", reason="permission denied")
+        except IsADirectoryError:
+            raise ScanFail("object_unreadable", reason="not a file")
+        except OSError as e:
+            if e.errno == 40:           # ELOOP: a link swapped in after the path was resolved
+                raise ScanFail("path_outside_root")
+            raise ScanFail("object_unreadable", reason="the file couldn't be opened (%s)" % (errno_name(e.errno)))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ScanFail("object_unreadable", reason="not a regular file")
+        if st.st_size > ctx.settings.object_max_mb * _MB:
+            raise ScanFail("object_too_large", limit_mb=ctx.settings.object_max_mb)
+        fobj = os.fdopen(os.dup(fd), "rb", buffering=0)
+        try:
+            sha, n, head = hash_in_place(fobj, ctx, clock=clock, opened_at=t_open)
+        finally:
+            fobj.close()
+        if n != st.st_size or not _same_file(st, os.fstat(fd)):
+            raise ScanFail("object_changed")
+        name = str(obj.get("name") or "") or os.fsdecode(os.path.basename(rel))
+        held = Fingerprinted(fd, st, real, sha, n, head, noatime, name)
+        fd = None
+        return held
     except Stopped:
-        ctx.forget_all()
-        return None
+        raise
+    except ScanFail as e:
+        return failed_from(e)
+    except MemoryError:
+        raise
+    except Exception as e:
+        f = failed_from(e)
+        if f["code"] == "unexpected":
+            log.warning(kv("object_unexpected", location_id=obj.get("location_id"), error=where(e)[0], where=where(e)[1]))
+        return f
     finally:
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
                 pass
+        if clock is not None:
+            clock.busy += time.perf_counter() - t_begin
+
+
+def read_file(obj, held, ctx, known=_ASK):
+    """The second pass: read what the first found, unless the installation knows it. Returns the object's own
+    fields; its parts are in ctx (some may have gone in pieces already). Raises Stopped, leaving the working files
+    to the caller, who may still hand in what is ready."""
+    src = None
+    t_begin = time.perf_counter()
+    try:
+        src = Source(held.name, path=_fd_path(held.fd, held.real), size=held.n, sha256=held.sha, head=held.head,
+                     noatime=held.noatime)
+        fields = read_source(src, ctx, known)
+        if not _same_file(held.st, os.fstat(held.fd)):
+            raise ScanFail("object_changed")
+    except Stopped:
+        raise
+    except ScanFail as e:
+        ctx.discard_from(0)
+        ctx.forget_all()
+        return failed_from(e)
+    except MemoryError:
+        raise
+    except Exception as e:
+        ctx.discard_from(0)
+        ctx.forget_all()
+        f = failed_from(e)
+        if f["code"] == "unexpected":
+            log.warning(kv("object_unexpected", location_id=obj.get("location_id"), error=where(e)[0], where=where(e)[1]))
+        return f
+    finally:
+        if src is not None:
+            src.cleanup()
+        held.close()
+        if ctx.source_clock is not None:
+            ctx.source_clock.busy += time.perf_counter() - t_begin
+    if fields["outcome"] != "done":
+        ctx.forget_all()
+    return fields
+
+
+def scan_file_object(obj, scope, root_real):
+    """One file in one go (the tests' and the tools' way): the element, or None when a stop left it unread."""
+    loc = obj["location_id"]
+    ctx = ReadCtx(scope, loc)
+    try:
+        held = fingerprint_file(obj, ctx, root_real)
+        if isinstance(held, dict):
+            return object_element(loc, held)
+        fields = read_file(obj, held, ctx)
+        return object_element(loc, fields, ctx.take_rest() if fields.get("outcome") == "done" else None)
+    except Stopped:
+        ctx.forget_all()
+        return None
 
 
 def errno_name(num):
@@ -3539,9 +4620,11 @@ def errno_name(num):
 
 
 def _forget_all(self):
-    for _ref, path in self.shared["written"]:
+    """Removes the working files of what wasn't handed in. What was handed in is the database's."""
+    with self.shared["lock"]:
+        gone, self.shared["written"] = self.shared["written"], []
+    for _ref, path in gone:
         remove_tree(path)
-    self.shared["written"] = []
 
 
 ReadCtx.forget_all = _forget_all
@@ -3554,7 +4637,7 @@ ReadCtx.forget_all = _forget_all
 #   bytea left out. A read-only transaction, a server-side cursor, parts of 50,000 rows.
 # ---------------------------------------------------------------------------
 _TABLE_CATALOG_SQL = (
-    "select c.oid, n.nspname, c.relname, c.relkind"
+    "select c.oid, n.nspname, c.relname, c.relkind, c.reltuples::bigint"
     "  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace"
     " where n.nspname = %s and c.relname = %s and c.relkind in ('r', 'p', 'v', 'm', 'f')")
 _TABLE_COLUMNS_SQL = (
@@ -3589,10 +4672,11 @@ class TableConnections(object):
     """One psycopg2 connection per reading thread (a database handle is one per thread, ds_connect_lib),
     opened through ds_connect_lib, closed when the queue ends, dropped when it breaks."""
 
-    def __init__(self, source_type, connection, settings):
+    def __init__(self, source_type, connection, settings, meter=None):
         self.source_type = source_type
         self.connection = connection
         self.settings = settings
+        self.meter = meter              # the queue's SourceMeter: each connection made, and its time
         self.local = threading.local()
         self.lock = threading.Lock()
         self.handles = []
@@ -3602,11 +4686,15 @@ class TableConnections(object):
         h = getattr(self.local, "handle", None)
         if h is not None and not h.client.closed:
             return h.client
+        t = time.perf_counter()
         try:
             h = ds_connect_lib.connect(self.source_type, self.connection, file_roots=self.settings.file_roots,
                                        ca_file=self.settings.ca_bundle, proxy=self.settings.proxy())
         except ds_connect_lib.ConnectError as e:
             raise QueueAbort(e.code, e.params)
+        finally:
+            if self.meter is not None:
+                self.meter.connect(time.perf_counter() - t)
         self.local.handle = h
         with self.lock:
             self.handles.append(h)
@@ -3642,31 +4730,49 @@ class TableConnections(object):
             raise QueueAbort(res.code, res.params)
 
 
-def scan_table_object(obj, scope, conns):
+def scan_table_object(obj, scope, conns, ctx=None):
     """One table: (element) when handed in, None when a stop left it unread. A table has no fingerprint
-    (ruling 4): content is null, and it is read on every run."""
+    (ruling 4): content is null, and it is read on every run. Its in_hand entry counts the rows read, with the
+    source's own estimate of how many it holds (note 2026-49-169 §5)."""
     import psycopg2
     from psycopg2 import sql as pgsql
     from psycopg2 import errors as pgerr
     loc = obj["location_id"]
-    ctx = ReadCtx(scope, loc)
+    ctx = ctx or ReadCtx(scope, loc)
+    prog = ctx.progress
+    clock = ctx.source_clock or SourceClock()      # what the source's calls cost (note 2026-49-210 §3.1)
+    clock.table = True
     conn = None
     sink = None
+    t_begin = None
     try:
         conn = conns.get()
+        t_begin = time.perf_counter()
         if conn.status != psycopg2.extensions.STATUS_READY:
             conn.rollback()
         conn.set_session(readonly=True, autocommit=False)
         with conns.lock:
             conns.active.add(conn)
         with conn.cursor() as cur:
-            cur.execute(_TABLE_CATALOG_SQL, (str(obj.get("path") or ""), str(obj.get("name") or "")))
-            found = cur.fetchone()
+            clock.begun = True
+            t = time.perf_counter()
+            try:
+                cur.execute(_TABLE_CATALOG_SQL, (str(obj.get("path") or ""), str(obj.get("name") or "")))
+                found = cur.fetchone()
+            finally:
+                clock.wait += time.perf_counter() - t
             if found is None:
                 raise ScanFail("object_gone")
-            oid, nsp, rel, kind = found
-            cur.execute(_TABLE_COLUMNS_SQL, (oid,))
-            catalog = cur.fetchall()
+            oid, nsp, rel, kind, estimate = found
+            if prog is not None:
+                prog.begin("table", count_bytes=False)
+                prog.entries_estimate = int(estimate) if estimate is not None and estimate >= 0 else None
+            t = time.perf_counter()
+            try:
+                cur.execute(_TABLE_COLUMNS_SQL, (oid,))
+                catalog = cur.fetchall()
+            finally:
+                clock.wait += time.perf_counter() - t
         kept = [c for c in catalog if not _pg_left_out(c[2], c[5])]
         left_out = len(catalog) - len(kept)
         names = []
@@ -3694,15 +4800,29 @@ def scan_table_object(obj, scope, conns):
         rows = 0
         with conn.cursor(name="ds_scan_%s" % uuid.uuid4().hex) as cur:
             cur.itersize = TABLE_FETCH_ROWS
+            t_query = time.perf_counter()
             cur.execute(statement)
+            clock.wait += time.perf_counter() - t_query
             while True:
                 ctx.check()
-                batch = cur.fetchmany(TABLE_FETCH_ROWS)
+                t = time.perf_counter()
+                try:
+                    batch = cur.fetchmany(TABLE_FETCH_ROWS)
+                finally:
+                    t2 = time.perf_counter()
+                    clock.wait += t2 - t
+                if clock.first_row is None:
+                    clock.first_row = clock.first_byte = t2 - t_query      # a table's first byte is its first row's (or the end's)
+                else:
+                    clock.flow += t2 - t
                 if not batch:
                     break
+                clock.rows += len(batch)
                 for row in batch:
                     rows += 1
                     sink.add_row([clean_text(v) if v is not None else None for v in row], rows)
+                if prog is not None:
+                    prog.entries_done = rows
         conn.rollback()
         meta["rows"] = rows
         if scope.write:
@@ -3756,6 +4876,8 @@ def scan_table_object(obj, scope, conns):
             log.warning(kv("object_unexpected", location_id=loc, error=where(e)[0], where=where(e)[1]))
         return object_element(loc, f)
     finally:
+        if t_begin is not None:
+            clock.busy += time.perf_counter() - t_begin
         if conn is not None:
             with conns.lock:
                 conns.active.discard(conn)
@@ -3806,6 +4928,8 @@ class Db(object):
         self.missing = []           # what the contract check found missing
         self.checked = False        # the contract has been checked at least once since the link came up
         self.base_ok = False        # ... and the base holds: the worker may check in (standard 2026-49-105 §3)
+        self.optional = set()       # the calls of CONTRACT_OPTIONAL the database has (standard 2026-49-187 §1.3)
+        self.server_start = None    # when the server last started: a lost call counts only if the database stayed up
 
     def _server_settings(self):
         return {"application_name": self.s.service, "tcp_keepalives_idle": "30", "tcp_keepalives_interval": "10",
@@ -3832,6 +4956,7 @@ class Db(object):
                                                   **self._conn_kw())
             for ch in LISTEN_CHANNELS:
                 await self.listen.add_listener(ch, self._notified)
+            self.server_start = await self.listen.fetchval("select pg_catalog.pg_postmaster_start_time()", timeout=10)
             self.checked = False
             self.up = True
         except (OSError, asyncio.TimeoutError, asyncpg.InterfaceError, asyncpg.CannotConnectNowError,
@@ -3880,11 +5005,12 @@ class Db(object):
         """select sentinel.<fn>(name => $1::type, ...): the decoded answer. Raises Refused (matched on the
         HINT), ContractBroken, NotService or DbAway. fn and the names come from CONTRACT, never from data."""
         import asyncpg
-        if fn not in CONTRACT:
+        spec = CONTRACT.get(fn) or CONTRACT_OPTIONAL.get(fn)
+        if spec is None:
             raise ValueError("not in the contract")
         if self.pool is None:
             raise DbAway("closed")
-        names = [k for k in params if k in CONTRACT[fn]]
+        names = [k for k in params if k in spec]
         sql_text = "select sentinel.%s(%s)" % (fn, ", ".join("%s => $%d::%s" % (k, i + 1, PARAM_TYPES[k]) for i, k in enumerate(names)))
         args = [params[k] for k in names]
         try:
@@ -3899,11 +5025,17 @@ class Db(object):
                 raise NotService()
             if state.startswith("PT"):
                 raise Refused(state, hint, getattr(e, "detail", None))
-            if isinstance(e, (asyncpg.ConnectionDoesNotExistError, asyncpg.AdminShutdownError, asyncpg.CannotConnectNowError,
-                              asyncpg.QueryCanceledError)) or state.startswith("08") or state.startswith("57P"):
+            if state == "57P02":
+                raise DbAway(type(e).__name__, "crash")
+            if isinstance(e, asyncpg.QueryCanceledError):
+                raise DbAway(type(e).__name__, "call_timeout")
+            if isinstance(e, (asyncpg.ConnectionDoesNotExistError, asyncpg.AdminShutdownError, asyncpg.CannotConnectNowError)) \
+                    or state.startswith("08") or state.startswith("57P"):
                 raise DbAway(type(e).__name__)
             raise
-        except (OSError, asyncio.TimeoutError, asyncpg.InterfaceError) as e:
+        except asyncio.TimeoutError as e:
+            raise DbAway(type(e).__name__, "call_timeout")
+        except (OSError, asyncpg.InterfaceError) as e:
             raise DbAway(type(e).__name__)
 
     async def check_contract(self):
@@ -3918,7 +5050,8 @@ class Db(object):
                     "select p.proname, coalesce(p.proargnames, '{}'::text[]) as names,"
                     "       has_function_privilege(p.oid, 'execute') as can"
                     "  from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace"
-                    " where n.nspname = 'sentinel' and p.proname = any($1::text[])", list(CONTRACT), timeout=30)
+                    " where n.nspname = 'sentinel' and p.proname = any($1::text[])", list(CONTRACT) + list(CONTRACT_OPTIONAL),
+                    timeout=30)
         except (OSError, asyncio.TimeoutError, asyncpg.InterfaceError, asyncpg.ConnectionDoesNotExistError) as e:
             raise DbAway(type(e).__name__)
         found = collections.defaultdict(list)
@@ -3937,6 +5070,8 @@ class Db(object):
                 best = max(variants, key=lambda v: len(set(params) & v[0]))[0]
                 missing.extend(fn + "." + p for p in params if p not in best)
         self.missing = missing
+        self.optional = set(fn for fn, params in CONTRACT_OPTIONAL.items()
+                            if any(set(params) <= names and can for names, can in found.get(fn, [])))
         self.base_ok = not any(m.split(".")[0].split(" ")[0] in CONTRACT_BASE for m in missing)
         self.checked = True
         return missing
@@ -3946,6 +5081,8 @@ class Db(object):
 # 9. THE WORKER: CHECK-IN, HEARTBEAT, CLAIMING, THE QUEUE, RENEWALS, HAND-INS, STOPPING
 # ===========================================================================
 import concurrent.futures
+import heapq
+import itertools
 
 
 class Shutdown(Exception):
@@ -3998,9 +5135,10 @@ _READER_LIBRARIES = (("txt", None, None), ("csv", None, None), ("json", None, No
                      ("xls", "xlrd", "xlrd"), ("zip", None, None))
 
 
-def scan_loaded():
+def scan_loaded(env=None):
     """What decides what scan can do (standard 2026-48-37 §18.2), each {kind, name, version, count, ok, why}.
-    Kinds: reader (one per format, with the library it is built on), writer (the working files), ocr."""
+    Kinds: reader (one per format, with the library it is built on), writer (the working files), library (ds_rows,
+    the compiled walk of xlsx sheets: its version, or why it isn't loaded), ocr."""
     import importlib.metadata as _md
     import importlib.util as _iu
 
@@ -4024,8 +5162,38 @@ def scan_loaded():
         out.append({"kind": "reader", "name": name, "version": version, "count": None, "ok": ok, "why": why})
     version, ok, why = lib("pyarrow", "pyarrow")
     out.append({"kind": "writer", "name": "parquet", "version": version, "count": None, "ok": ok, "why": why})
+    mod = ds_rows_module()
+    switch = str((os.environ if env is None else env).get("DS_SCAN_COMPILED_WALK") or "on").strip().lower()
+    if mod is None:
+        out.append({"kind": "library", "name": "ds_rows", "version": None, "count": None, "ok": False, "why": "not_installed"})
+    else:
+        version = "ds_rows " + str(getattr(mod, "__version__", "?"))
+        off = switch in ("off", "false", "0", "no")
+        out.append({"kind": "library", "name": "ds_rows", "version": version, "count": None, "ok": not off, "why": "off" if off else None})
     out.append({"kind": "ocr", "name": "ocr", "version": None, "count": None, "ok": False, "why": "not_in_build"})
+    for item in out:
+        item["origin"] = "build"        # everything scan loads ships with Data Sentinel; a site adds nothing (standard 2026-49-187 §7)
     return out
+
+
+# What scan loads before it is ready: the libraries its readers are built on, imported once (standard 2026-49-187 §6).
+# Each is optional: one that can't be imported is logged and the report says it isn't loaded, as before.
+_LOAD_MODULES = ("lxml.etree", "pyarrow", "pyarrow.csv", "pyarrow.parquet", PdfDocument.LIBRARY[1], "xlrd", "ds_rows")
+
+
+def load_readers(step_done=None):
+    """Imports the readers' libraries. step_done(step, steps) after each. Returns the modules that failed, by name."""
+    import importlib
+    mods = [m for m in _LOAD_MODULES if m]
+    failed = []
+    for i, m in enumerate(mods):
+        try:
+            importlib.import_module(m)
+        except Exception as e:
+            failed.append((m, type(e).__name__))
+        if step_done is not None:
+            step_done(i + 1, len(mods))
+    return failed
 
 
 def scan_report(settings=None, env=None):
@@ -4033,7 +5201,7 @@ def scan_report(settings=None, env=None):
     title = {"worker": "scan", "version": VERSION, "connect": lib_version(), "python": sys.version.split()[0]}
     env = os.environ if env is None else env
     doc, _lines = worker_report(title, SETTINGS_SPEC, SECRET_FILES, env=env, required=REQUIRED_SETTINGS,
-                                reads=scan_reads_from_env(env), loaded=scan_loaded(), standard=STANDARD_EDITION)
+                                reads=scan_reads_from_env(env), loaded=scan_loaded(env), standard=STANDARD_EDITION)
     return doc
 
 
@@ -4155,6 +5323,11 @@ class Worker(object):
         self.dir_next = 0.0
         self.dir_tries = 0
         self.set_aside = None
+        self.in_hand_taken = None       # whether the database takes in_hand in a renewal's progress: None until tried
+        self.contract = None            # the edition the check-in's answer names, as four numbers; None where it names none
+        self.loading = None             # (step, steps) while the readers' libraries load; None once loaded
+        self.loaded = False
+        self.release_notes = release_notes_file()
         self.capabilities = scan_capabilities(settings)
         self.version = "%s (connect %s)" % (VERSION, lib_version())
         self.queue = None
@@ -4174,7 +5347,7 @@ class Worker(object):
     @property
     def ready(self):
         return (self.db.up and self.contract_ok and self.worker_id is not None and self.dir_problem is None and self.set_aside is None
-                and not self.closing)
+                and self.loaded and not self.closing)
 
     def health(self):
         problem = None
@@ -4186,9 +5359,11 @@ class Worker(object):
             elif not self.contract_ok and self.db.missing:
                 problem = health_item("contract_missing", missing=list(self.db.missing)[:20])
             elif self.dir_problem:
-                problem = health_item("work_dir_unusable", setting=self.dir_problem["setting"], step=self.dir_problem["step"])
+                problem = health_item("folder_unusable", setting=self.dir_problem["setting"], step=self.dir_problem["step"])
             elif self.set_aside is not None:
                 problem = health_item("queue_set_aside", run_id=self.set_aside["run_id"])
+            elif not self.loaded and self.loading is not None:
+                problem = health_item("loading", what="the readers", step=self.loading[0], steps=self.loading[1])
             else:
                 problem = health_item("starting")
         detail = {"last_ask": self.last_ask, "asks": self.asks, "queues_done": self.queues_done, "threads": self.s.threads,
@@ -4247,6 +5422,7 @@ class Worker(object):
         exit; after a reconnect the contract check, LISTEN, then read what is due at once."""
         delay = 1.0
         last_missing = None
+        failed_why = None
         while not self.done.is_set():
             if not self.db.up:
                 if self.worker_id is not None:
@@ -4254,11 +5430,16 @@ class Worker(object):
                 try:
                     await self.db.open()
                     delay = 1.0
+                    failed_why = None
                     self.contract_ok = False
                     self.contract_next = 0.0
                     self.contract_tries = 0
                     log.info(kv("database_connected", links=2))
-                except DbAway:
+                except DbAway as e:
+                    # once, and again when the cause changes: the error's class only, never a connection value (note 2026-49-117)
+                    if e.cls != failed_why:
+                        failed_why = e.cls
+                        log.warning("scan=db_connect_failed why=%s" % _kv_value(e.cls))
                     await self._sleep_or_wake(delay)
                     delay = min(delay * 2, RECONNECT_MAX_SEC)
                     continue
@@ -4365,8 +5546,16 @@ class Worker(object):
                                          v_capabilities=self.capabilities, v_report=self.report())
                 self.worker_id = int(ans["worker_id"])
                 self.status = "starting"
+                self.contract = _contract_numbers(ans.get("contract"))
+                if self.contract is not None:
+                    # the edition decides, by its four numbers (standard 2026-49-187 §3); with none named, in_hand is tried once
+                    self.in_hand_taken = self.contract >= IN_HAND_CONTRACT
                 log.info(kv("checked_in", worker_id=self.worker_id, types=",".join(self.capabilities[STAGE]["types"]) or "-",
+                            contract=".".join(str(n) for n in self.contract) if self.contract else "not_named",
+                            in_hand={True: "sent", False: "not_sent"}.get(self.in_hand_taken, "tried_once"),
+                            source="sent" if self.source_taken() else "not_sent",
                             report=ans.get("report") or "-", report_problem=ans.get("report_problem") or "-"))
+                await self.post_release_notes()
             except DbAway:
                 self.db_lost()
             except ContractBroken:
@@ -4378,6 +5567,55 @@ class Worker(object):
             except Refused as e:
                 log.error(kv("checkin_refused", hint=e.hint))
                 await asyncio.sleep(30)
+
+    def source_taken(self):
+        """Whether the renewal's progress carries `source`: only where the check-in names the edition that takes it
+        or a later one (note 2026-49-210 §3.1, rule 5). Decided by the four numbers, never by trying."""
+        return self.contract is not None and self.contract >= SOURCE_CONTRACT
+
+    async def post_release_notes(self):
+        """After every check-in (standard 2026-49-187 §1.3): the file's hash, and the document when the database asks
+        for it. Never holds the worker up and changes nothing in its health; skipped where the database lacks the call."""
+        if "sys_post_release_notes" not in self.db.optional:
+            log.info(kv("release_notes", kept="-", why="not_in_database"))
+            return
+        doc, digest = self.release_notes
+        if doc is None:
+            log.warning(kv("release_notes", kept="-", why="file_unreadable"))
+            return
+        try:
+            ans = await self.db.call("sys_post_release_notes", timeout=20, v_worker_id=self.worker_id, v_hash=digest, v_notes=None) or {}
+            why = ans.get("why")
+            sent = "hash"
+            if why == "notes_needed":
+                ans = await self.db.call("sys_post_release_notes", timeout=20, v_worker_id=self.worker_id, v_hash=digest,
+                                         v_notes=doc) or {}
+                sent = "document"
+            refused = ans.get("refused") or []
+            log.info(kv("release_notes", kept=ans.get("kept"), why=ans.get("why") or why or "-", sent=sent, versions=ans.get("versions"),
+                        new=ans.get("new"), replaced=ans.get("replaced"), unchanged=ans.get("unchanged"), older=ans.get("older"),
+                        refused=len(refused) if isinstance(refused, list) else refused))
+        except Refused as e:
+            log.warning(kv("release_notes", kept=False, why="refused", hint=e.hint))
+        except (DbAway, ContractBroken) as e:
+            log.warning(kv("release_notes", kept=False, why=type(e).__name__))
+        except Exception as e:
+            log.warning(kv("release_notes", kept=False, why="error", error=where(e)[0]))
+
+    async def load(self):
+        """The readers' libraries, imported before the worker is ready, its health saying how far (standard 2026-49-187 §6)."""
+        if self.loaded:
+            return
+        def step_done(step, steps):
+            self.loading = (step, steps)
+        self.loading = (0, len([m for m in _LOAD_MODULES if m]))
+        t0 = time.monotonic()
+        failed = await self.loop.run_in_executor(self.executor, load_readers, step_done)
+        for name, cls in failed:
+            log.warning(kv("load_failed", what=name, error=cls))
+        self.loading = None
+        self.loaded = True
+        log.info(kv("loaded", what="readers", seconds=round(time.monotonic() - t0, 2), failed=len(failed)))
 
     def report(self):
         try:
@@ -4427,6 +5665,22 @@ class Worker(object):
         except NotService:
             self.fatal_not_service()
 
+    async def last_heartbeat(self):
+        """`stopped`, the worker's last word (standard 2026-49-187 §2): from db 2026-48-29 the database lets go of what the
+        worker held at it. No other call follows. Refused, failed or not sent at all, the worker exits anyway."""
+        self.status = "stopped"
+        if self.worker_id is None or not self.db.up:
+            log.info(kv("last_heartbeat", status="stopped", sent=False, why="no_link"))
+            return
+        try:
+            await asyncio.wait_for(self.db.call("sys_post_worker_heartbeat", timeout=5, v_worker_id=self.worker_id, v_status="stopped",
+                                                v_health=self.health()), 6)
+            log.info(kv("last_heartbeat", status="stopped", sent=True))
+        except Refused as e:
+            log.warning(kv("last_heartbeat", status="stopped", sent=False, why="refused", hint=e.hint))
+        except Exception as e:
+            log.warning(kv("last_heartbeat", status="stopped", sent=False, why=type(e).__name__))
+
     async def heartbeat_loop(self):
         while not self.done.is_set():
             try:
@@ -4453,6 +5707,8 @@ class Worker(object):
             await self.checkin()
             if self.worker_id is None:
                 return
+            await self.heartbeat()
+            await self.load()
             await self.heartbeat()
             await self.take_held()
             await self.idle_loop()
@@ -4567,6 +5823,7 @@ class Worker(object):
             self.done.set()
         for t in self.tasks:
             t.cancel()
+        await self.last_heartbeat()
         try:
             await asyncio.wait_for(self.db.close(), 3)
         except Exception:
@@ -4576,8 +5833,67 @@ class Worker(object):
         log.info(kv("stopped", seconds=round(time.monotonic() - self.sigterm_at, 1)))
 
 
+class Slots(object):
+    """The reading threads, given out by priority: an object ready to be read goes before one waiting for its
+    first pass, so what was fingerprinted ahead is read soon and doesn't wait in hand."""
+    READ, FINGERPRINT = 0, 1
+
+    def __init__(self, n):
+        self.free = n
+        self.waiters = []
+        self.seq = itertools.count()
+
+    async def acquire(self, prio):
+        if self.free > 0 and not self.waiters:
+            self.free -= 1
+            return
+        fut = asyncio.get_running_loop().create_future()
+        heapq.heappush(self.waiters, (prio, next(self.seq), fut))
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if fut.done() and not fut.cancelled():
+                self.release()
+            raise
+
+    def release(self):
+        while self.waiters:
+            _p, _s, fut = heapq.heappop(self.waiters)
+            if not fut.done():
+                fut.set_result(True)
+                return
+        self.free += 1
+
+
+class InHand(object):
+    """One object in hand, from its first pass to its element: its try, its context (parts, progress), and how many
+    pieces of it went in."""
+
+    def __init__(self, obj, ctx):
+        self.obj = obj
+        self.loc = obj["location_id"]
+        self.size = int(obj.get("bytes") or 0)
+        self.try_no = obj.get("try_no") if isinstance(obj.get("try_no"), int) else None
+        self.suspect = bool(obj.get("suspect"))
+        self.ctx = ctx
+        self.prog = ctx.progress
+        self.pieces = 0
+        self.lost = False           # reported lost, or failed meanwhile: nothing more of it is handed in
+        self.started = False        # a reading thread has begun on it: from then on it is in hand
+
+    def begin(self):
+        if not self.started:
+            self.started = True
+            self.prog.t0 = time.monotonic()
+
+
 class QueueRun(object):
-    """One claimed scan queue: read its objects, hand in what was found, renew, finish."""
+    """One claimed scan queue: read its objects, hand in what was found, renew, finish.
+
+    Contract 2026.48.60.25 and note 2026-49-169: objects are fingerprinted a little ahead of their reading, so their
+    known-content lookups go together; an object is announced only when it must be (a suspect, alone; 64 MB or more,
+    before it is read; before its first piece; still in hand after 10 seconds); what is read of an object in hand is
+    handed in at each hand-in, in listing order; the hand-in has its own one-minute clock and runs beside the reading."""
 
     def __init__(self, worker, claim, resumed):
         self.w = worker
@@ -4592,16 +5908,15 @@ class QueueRun(object):
         self.data_source_id = self.block.get("data_source_id")
         self.write = run_writes(self.block)
         self.full = str(self.block.get("run_mode") or "") == "force"
-        cp = self.block.get("checkpoint")
-        self.checkpoint = cp if isinstance(cp, dict) else {}
         self.stop_event = threading.Event()
         self.end = None                 # completed | held_lost | stop | cancel | pause | sigterm | abort | error | set_aside
         self.no_new = False
         self.abort = None
         self.error = None
-        self.reading = {}
+        self.inhand = {}                # location_id -> InHand
+        self.announced = set()          # locations announced at this attempt
         self.inflight = set()
-        self.pending = []
+        self.pending = []               # finished elements, and pieces of objects stopped in hand
         self.pending_parts = 0
         self.last_handin = time.monotonic()
         self.counts = {"objects": 0, "bytes": 0, "done": 0, "skipped": 0, "failed": 0, "parts": 0}
@@ -4610,18 +5925,23 @@ class QueueRun(object):
         self.after = None
         self.more = asyncio.Event()
         self.renew_now = asyncio.Event()
-        self.renewed = asyncio.Event()
         self.renew_lock = asyncio.Lock()
+        self.flush_lock = asyncio.Lock()
+        self.handin_wake = asyncio.Event()
+        self.lookup_wake = asyncio.Event()
         self.finished = False
         self.scope = None
         self.root_real = None
         self.dir_handle = None
         self.conns = None
-        self.known_queue = []
-        self.known_task = None
-        self.refusals = {}
+        self.slots = Slots(max(1, self.s.threads))
+        self.ahead = asyncio.Semaphore(max(LOOKUP_AHEAD, self.s.threads))
+        self.hashing = 0                # objects in their first pass now: more fingerprints are coming
+        self.lookups = []               # [(sha256, future, urgent, since)]
+        self.tasks = []
         self.waiting_space = False
         self.kick = asyncio.Event()     # set by a stop: every wait of the queue wakes at once
+        self.source = SourceMeter(table=self.source_type == "postgres")  # what the source costs, since the claim (note 2026-49-210 §3.1)
 
     # ---------------------------------------------------------------- what the summary shows
     def holding(self):
@@ -4629,8 +5949,8 @@ class QueueRun(object):
                 "source_type": self.source_type, "full": self.full, "classify": self.write}
 
     def detail(self):
-        return {"run_id": self.run_id, "partition_id": self.partition_id, "attempt": self.attempt, "reading": len(self.reading),
-                "handed_in": self.counts["objects"], "pending": len(self.pending)}
+        return {"run_id": self.run_id, "partition_id": self.partition_id, "attempt": self.attempt, "reading": len(self.inhand),
+                "handed_in": self.counts["objects"], "pending": len(self.pending), "source": self.source.doc()}
 
     def notified(self, payload):
         try:
@@ -4653,13 +5973,12 @@ class QueueRun(object):
                     source_type=self.source_type, full=self.full, classify=self.write,
                     classifications=_classifications_seen(self.block)))
         self.w.set_work("working", stage=self.stage, run_id=self.run_id)
-        renew_task = asyncio.ensure_future(self.renew_loop())
+        self.tasks = [asyncio.ensure_future(self.renew_loop()), asyncio.ensure_future(self.clock()),
+                      asyncio.ensure_future(self.lookup_loop())]
         try:
             ans = await self.renew_once()
             if ans.get("held"):
                 await self.prepare()
-            if self.end is None and self.resumed:
-                await self.resume_marking()
             if self.end is None:
                 await self.work_loop()
         except QueueAbort as e:
@@ -4680,8 +5999,13 @@ class QueueRun(object):
                 await self.finish()
             finally:
                 self.finished = True
-                renew_task.cancel()
+                for t in self.tasks:
+                    t.cancel()
+                self._answer_lookups()
                 self.cleanup()
+                # what the source cost, one line at the queue's end, whatever the end (note 2026-49-210 §3.1, rule 4)
+                log.info(kv("source_measured", run_id=self.run_id, partition_id=self.partition_id, attempt=self.attempt,
+                            source_type=self.source_type or "-", end=self.end or "-", **self.source.line()))
 
     async def prepare(self):
         """The data source's connection, and a handle: the root for a file system, a connection per thread
@@ -4695,37 +6019,27 @@ class QueueRun(object):
         loop = asyncio.get_running_loop()
         if self.source_type == "directory":
             def _open():
+                t = time.perf_counter()
                 try:
                     return ds_connect_lib.connect("directory", connection, file_roots=self.s.file_roots, ca_file=self.s.ca_bundle,
                                                   proxy=self.s.proxy())
                 except ds_connect_lib.ConnectError as err:
                     raise QueueAbort(err.code, err.params)
+                finally:
+                    self.source.connect(time.perf_counter() - t)    # a file system's connect: its root checked, once a queue
             self.dir_handle = await loop.run_in_executor(self.w.executor, _open)
             self.root_real = self.dir_handle.client
         elif self.source_type == "postgres":
-            self.conns = TableConnections("postgres", connection, self.s)
+            self.conns = TableConnections("postgres", connection, self.s, meter=self.source)
             await loop.run_in_executor(self.w.executor, self.conns.get)
         lookup = self.lookup if not self.full else None
-        self.scope = Scope(self.s, self.run_id, self.write, self.full, self.stop_event, lookup=lookup, on_bytes=self._on_bytes)
+        self.scope = Scope(self.s, self.run_id, self.write, self.full, self.stop_event, lookup=lookup, on_bytes=self._on_bytes,
+                           source=self.source)
         connection = None
 
     def _on_bytes(self, n):
         with self.live_lock:
             self.live_bytes += n
-
-    async def resume_marking(self):
-        """The objects named in the checkpoint were being read when the last holder stopped: each is marked
-        failed (worker_stopped) and not read again."""
-        ids = [i for i in (self.checkpoint.get("reading") or []) if isinstance(i, int)]
-        if not ids:
-            return
-        log.info(kv("resume_marking", run_id=self.run_id, partition_id=self.partition_id, objects=len(ids)))
-        elements = [object_element(loc, _failed(reason("worker_stopped"))) for loc in ids]
-        for e in elements:
-            self._count(e, 0)
-        self.pending.extend(elements)
-        await self.flush()
-        self.checkpoint = {}
 
     async def work_loop(self):
         complete_refusals = 0
@@ -4734,21 +6048,34 @@ class QueueRun(object):
             if not page or not page.get("held"):
                 self.lost()
                 break
-            objs = page.get("objects") or []
+            objs = [o for o in (page.get("objects") or []) if isinstance(o, dict)]
             if objs:
                 self.w.set_work("working", stage=self.stage, run_id=self.run_id)
+                suspect = next((o for o in objs if o.get("suspect")), None)
+                if suspect is not None:
+                    await self.read_alone(suspect)          # a page with a suspect holds it alone
+                    continue
                 self.after = objs[-1].get("place", self.after)
                 await self.read_page(objs)
                 continue
-            if self.inflight:
-                await asyncio.wait(list(self.inflight))
+            await self.drain()
             await self.flush()
             if self.end is not None:
                 break
+            if page.get("suspect_out"):
+                continue                                    # the suspect given is still out: handed in now, ask again
             if page.get("more_coming"):
                 await self.wait_for_more()
                 continue
             self.w.set_work("winding_down", run_id=self.run_id)
+            if self.w.source_taken() and complete_refusals == 0:
+                # the source's last totals go in a renewal before the queue completes: completion adds the lease's
+                # last totals to the queue's (db note 2026-48-32 §5)
+                try:
+                    if not (await self.renew_once()).get("held"):
+                        break
+                except Refused as e:
+                    log.warning(kv("renew_refused", run_id=self.run_id, hint=e.hint))
             try:
                 ans = await self.w.call("sys_post_partition_complete", v_summary=self.summary(), **self._qkey())
             except Refused as e:
@@ -4761,7 +6088,7 @@ class QueueRun(object):
             if ans.get("done"):
                 self.end = "completed"
                 log.info(kv("queue_completed", run_id=self.run_id, partition_id=self.partition_id, noatime_refused=NOATIME_REFUSED[0],
-                            **self.counts))
+                            **self.summary()))
                 break
             why = ans.get("why")
             if why == "not_held":
@@ -4784,26 +6111,46 @@ class QueueRun(object):
         except asyncio.TimeoutError:
             pass
 
+    async def drain(self):
+        if self.inflight:
+            await asyncio.wait(list(self.inflight))
+
     async def read_page(self, objs):
-        sem = asyncio.Semaphore(self.s.threads)
+        """Every object of the page is started as soon as there is room ahead; the page doesn't wait for its last."""
         for obj in objs:
             if self.end is not None or self.no_new:
                 break
             if self.write and not await self.space_ok():
                 break
-            await sem.acquire()
+            await self.room()
+            await self.ahead.acquire()
             if self.end is not None or self.no_new:
-                sem.release()
+                self.ahead.release()
                 break
-            t = asyncio.ensure_future(self.read_one(obj, sem))
-            self.inflight.add(t)
-            t.add_done_callback(self.inflight.discard)
-            if self.due():
-                await self.flush()
-        if self.inflight:
-            await asyncio.wait(list(self.inflight))
-        if self.due():
-            await self.flush()
+            self.start(obj)
+
+    def start(self, obj):
+        t = asyncio.ensure_future(self.process(obj))
+        self.inflight.add(t)
+        t.add_done_callback(self.inflight.discard)
+        return t
+
+    async def read_alone(self, obj):
+        """A suspect (contract 2026.48.60.25 §2.2): everything else finished and handed in, then it is announced alone,
+        read alone and handed in before the next page is asked."""
+        await self.drain()
+        await self.flush()
+        if self.end is not None:
+            return
+        await self.ahead.acquire()
+        await self.start(obj)
+        await self.flush()
+
+    async def room(self):
+        """What waits for the hand-in stays under twice a hand-in's limits: past that, no new object starts."""
+        while self.end is None and (len(self.pending) >= 2 * BATCH_OBJECTS or self.pending_parts >= 2 * PARTS_PER_CALL):
+            self.handin_wake.set()
+            await self.nap(0.2)
 
     async def space_ok(self):
         """Below the free-space threshold of the working folder: show waiting_for_space and read nothing."""
@@ -4823,54 +6170,135 @@ class QueueRun(object):
                 self.waiting_space = True
                 log.warning(kv("waiting_for_space", run_id=self.run_id, free_mb=free // _MB, need_mb=self.s.work_min_free_mb))
             self.w.set_work("waiting_for_space", run_id=self.run_id)
-            if self.pending and not self.inflight:
+            if (self.pending or self.inhand) and not self.inflight:
                 await self.flush()
             await self.nap(WORK_SPACE_RECHECK_SEC)
         return False
 
-    async def read_one(self, obj, sem):
+    # ---------------------------------------------------------------- one object
+    async def process(self, obj):
         loc = obj.get("location_id")
+        if not isinstance(loc, int):
+            self.ahead.release()
+            return
         size = int(obj.get("bytes") or 0)
+        ctx = ReadCtx(self.scope, loc, progress=Progress(loc, size), clock=SourceClock())
+        ih = InHand(obj, ctx)
+        self.inhand[loc] = ih
+        loop = asyncio.get_running_loop()
+        held = None
+        element = None
         try:
-            if not isinstance(loc, int):
-                return
-            self.reading[loc] = size
-            if size >= CHECKPOINT_TOUCH_BYTES or self.source_type == "postgres":
-                await self.renew_soon()
-            loop = asyncio.get_running_loop()
-            element = await loop.run_in_executor(self.w.executor, self.read_blocking, obj)
-            if element is None or self.end in ("held_lost",):
-                if element is not None:
-                    self.drop([element])
-                return
-            self._count(element, size)
-            self.pending.append(element)
-            self.pending_parts += len(element.get("parts") or ())
-            if self.w.s.log_level == "debug":
-                log.debug(kv("object_read", location_id=loc, outcome=element.get("outcome"), code=element.get("code"),
-                             parts=len(element.get("parts") or ())))
+            if self.source_type == "postgres":
+                await self.slots.acquire(Slots.READ)
+                try:
+                    if not await self.begin(ih):
+                        return
+                    element = await loop.run_in_executor(self.w.executor, scan_table_object, obj, self.scope, self.conns, ctx)
+                finally:
+                    self.slots.release()
+                if element is None:
+                    raise Stopped()
+            elif self.source_type == "directory":
+                await self.slots.acquire(Slots.FINGERPRINT)
+                self.hashing += 1
+                try:
+                    if not await self.begin(ih):
+                        return
+                    held = await loop.run_in_executor(self.w.executor, fingerprint_file, obj, ctx, self.root_real)
+                finally:
+                    self.hashing -= 1
+                    self.lookup_wake.set()
+                    self.slots.release()
+                if isinstance(held, dict):
+                    fields, held = held, None
+                else:
+                    known = None if self.full else await self.ask(held.sha)
+                    ctx.check()
+                    await self.slots.acquire(Slots.READ)
+                    try:
+                        h, held = held, None
+                        fields = await loop.run_in_executor(self.w.executor, read_file, obj, h, ctx, known)
+                    finally:
+                        self.slots.release()
+                element = self.finish_object(ih, fields)
+            else:
+                raise QueueAbort("not_checkable", {})
+        except Stopped:
+            element = None
+            self.stopped_object(ih)
         except QueueAbort as e:
+            element = None
             if self.abort is None:
                 self.abort = e
             self.stop_all("abort")
         except Exception as e:
+            element = None
             if self.error is None:
                 self.error = e
             cls, fn = where(e)
             log.error(kv("object_error", location_id=loc, error=cls, where=fn))
             self.stop_all("error")
         finally:
-            self.reading.pop(loc, None)
-            sem.release()
+            if held is not None:
+                held.close()
+            self.source.object(ctx.source_clock)
+            self.inhand.pop(loc, None)
+            self.ahead.release()
+        if element is None or ih.lost or self.end in ("held_lost", "set_aside"):
+            if element is not None:
+                self.drop([element])
+            return
+        if ih.try_no is not None:
+            element["try"] = ih.try_no
+        self._count(element, size)
+        self.pending.append(element)
+        self.pending_parts += len(element.get("parts") or ())
+        if len(self.pending) >= HANDIN_OBJECTS or self.pending_parts >= PARTS_PER_CALL:
+            self.handin_wake.set()
+        if self.w.s.log_level == "debug":
+            log.debug(kv("object_read", location_id=loc, outcome=element.get("outcome"), code=element.get("code"),
+                         parts=len(element.get("parts") or ()), pieces=ih.pieces))
 
-    def read_blocking(self, obj):
-        if self.stop_event.is_set():
-            return None
-        if self.source_type == "directory":
-            return scan_file_object(obj, self.scope, self.root_real)
-        if self.source_type == "postgres":
-            return scan_table_object(obj, self.scope, self.conns)
-        raise QueueAbort("not_checkable", {})
+    async def begin(self, ih):
+        """A thread is on the object: it is in hand from now. A suspect is announced alone, and an object of 64 MB or more
+        before it is read (contract 2026.48.60.25). False when it mustn't be read."""
+        ih.begin()
+        if ih.suspect:
+            return await self.announce(ih, alone=True)
+        if ih.size >= ANNOUNCE_BYTES:
+            return await self.announce(ih)
+        return True
+
+    def finish_object(self, ih, fields):
+        """The object's last element: its own fields, and what of it wasn't handed in in pieces."""
+        rest = ih.ctx.take_rest() if fields.get("outcome") == "done" else []
+        element = object_element(ih.loc, fields, rest)
+        if ih.pieces:
+            element["parts_final"] = True
+            if element.get("outcome") == "failed":
+                log.warning(kv("object_failed_after_pieces", run_id=self.run_id, location_id=ih.loc, pieces=ih.pieces,
+                               code=element.get("code")))
+        return element
+
+    def stopped_object(self, ih):
+        """A stop inside an object: what is ready of it is handed in as a piece (note 2026-49-163 §3, point 8); it stays
+        given, and the next holder reads it again. The working files of the rest go."""
+        ctx = ih.ctx
+        if (ctx.shared.get("content") is not None and not ih.lost and ih.try_no is not None
+                and self.end not in ("held_lost", "set_aside")):
+            pieces = ctx.take_ready()
+            if pieces:
+                self.pending.append(self.piece(ih, pieces))
+                self.pending_parts += len(pieces)
+        ctx.forget_all()
+
+    def piece(self, ih, parts):
+        """A piece of an object in hand: its content and try, what is ready of it, parts_final false."""
+        ih.pieces += 1
+        self.counts["parts"] += len(parts)
+        return {"location_id": ih.loc, "outcome": "done", "content": ih.ctx.shared.get("content"), "try": ih.try_no,
+                "parts": parts, "parts_final": False}
 
     def _count(self, element, size):
         out = element.get("outcome")
@@ -4881,14 +6309,96 @@ class QueueRun(object):
         self.counts["parts"] += len(element.get("parts") or ())
 
     def summary(self):
-        return {k: int(v) for k, v in self.counts.items()}
+        out = {k: int(v) for k, v in self.counts.items()}
+        if self.scope is not None:
+            out.update((k, int(v)) for k, v in self.scope.ways().items())
+        return out
 
     def progress(self):
+        """The renewal's progress: the counts, bytes_read, reading, and in_hand, how far the worker is inside each
+        object it has had in hand for more than 60 seconds (note 2026-49-163 §3.2): counts only."""
         p = self.summary()
         with self.live_lock:
             p["bytes_read"] = int(self.live_bytes)
-        p["reading"] = len(self.reading)
+        p["reading"] = sum(1 for ih in list(self.inhand.values()) if ih.started)
+        if self.w.in_hand_taken is not False:
+            now = time.monotonic()
+            long_held = sorted((ih for ih in list(self.inhand.values()) if ih.started and now - ih.prog.t0 >= IN_HAND_REPORT_SEC),
+                               key=lambda ih: ih.prog.t0)
+            if long_held:
+                p["in_hand"] = [ih.prog.snapshot() for ih in long_held[:min(IN_HAND_MAX, self.s.threads)]]
+        if self.w.source_taken():
+            p["source"] = self.source.doc()
         return p
+
+    # ---------------------------------------------------------------- announcing (note 2026-49-169 §4)
+    async def announce(self, ih, alone=False):
+        """sys_post_object_start. False when the object mustn't be read or handed in: failed meanwhile, or the queue
+        lost. ih is the object in hand, or the location of a piece whose object has left the hand."""
+        loc = ih.loc if isinstance(ih, InHand) else ih
+        if loc in self.announced:
+            return True
+        self.announced.add(loc)
+        try:
+            ans = await self.w.call("sys_post_object_start", v_location_id=loc, v_alone=bool(alone), **self._qkey()) or {}
+        except Refused as e:
+            log.warning(kv("announce_refused", run_id=self.run_id, location_id=loc, hint=e.hint))
+            return True
+        if ans.get("held") is False:
+            self.lost()
+            return False
+        if ans.get("started") is False:
+            log.info(kv("object_not_started", run_id=self.run_id, location_id=loc, why=ans.get("why")))
+            if isinstance(ih, InHand):
+                ih.lost = True
+                ih.ctx.shared["cancel"] = True
+            return False
+        if isinstance(ih, InHand) and isinstance(ans.get("try_no"), int):
+            ih.try_no = ans["try_no"]
+        if self.w.s.log_level == "debug":
+            log.debug(kv("object_announced", location_id=loc, alone=bool(alone), try_no=ans.get("try_no")))
+        return True
+
+    # ---------------------------------------------------------------- the clock: announcing, hand-ins
+    async def clock(self):
+        """Every second: objects in hand for 10 seconds are announced, and a hand-in goes when one is due (10 seconds
+        after the last, or at once when a count is reached), whatever the readers are doing (note 2026-49-180 §4)."""
+        next_check = time.monotonic() + HANDIN_CHECK_SEC
+        while not self.finished:
+            try:
+                await asyncio.wait_for(self.handin_wake.wait(), 1.0)
+            except asyncio.TimeoutError:
+                pass
+            woke = self.handin_wake.is_set()
+            self.handin_wake.clear()
+            if self.finished or self.end is not None:
+                continue
+            try:
+                await self.announce_due()
+                now = time.monotonic()
+                if woke or now >= next_check:
+                    next_check = time.monotonic() + HANDIN_CHECK_SEC
+                    if self.due():
+                        await self.flush()
+            except Shutdown:
+                return
+            except Exception as e:
+                log.warning(kv("handin_clock_failed", error=where(e)[0]))
+
+    async def announce_due(self):
+        """Case 4: an object still in hand after ANNOUNCE_AFTER_SEC is announced, so every object the run's page lists
+        at 60 seconds is one the database holds as in hand. A short object is read without being announced."""
+        now = time.monotonic()
+        for ih in list(self.inhand.values()):
+            if ih.started and ih.loc not in self.announced and now - ih.prog.t0 >= ANNOUNCE_AFTER_SEC:
+                await self.announce(ih)
+
+    def due(self):
+        waiting = sum(len(ih.ctx.parts) - ih.ctx.handed() for ih in list(self.inhand.values()))
+        if not self.pending and not waiting:
+            return False
+        return (len(self.pending) >= HANDIN_OBJECTS or self.pending_parts + waiting >= PARTS_PER_CALL
+                or time.monotonic() - self.last_handin >= BATCH_SEC)
 
     # ---------------------------------------------------------------- stopping
     def stop_all(self, end):
@@ -4926,6 +6436,7 @@ class QueueRun(object):
     def set_aside(self, what, hint):
         self.end = "set_aside"
         self.stop_event.set()
+        self.kick.set()
         self.w.set_aside = {"run_id": self.run_id, "partition_id": self.partition_id, "call": what, "hint": hint or "-"}
         log.error(kv("queue_set_aside", run_id=self.run_id, partition_id=self.partition_id, call=what, hint=hint))
 
@@ -4946,9 +6457,8 @@ class QueueRun(object):
         end = self.end
         if self.inflight:
             limit = STOP_LIMIT_SEC - 3 if end in ("stop", "cancel", "pause") else 5
+            self._answer_lookups()
             await asyncio.wait(list(self.inflight), timeout=limit)
-        if self.known_task is not None:
-            self.known_task.cancel()
         if end in ("held_lost", "set_aside"):
             self.drop(self.pending)
             self.pending = []
@@ -4961,7 +6471,7 @@ class QueueRun(object):
         try:
             if self.pending:
                 await self.flush(deadline=deadline)
-            if self.end == "held_lost":
+            if self.end in ("held_lost", "set_aside"):
                 return
             if end in ("stop", "cancel", "pause"):
                 await self.renew_once(deadline=deadline)
@@ -5015,21 +6525,24 @@ class QueueRun(object):
             except Exception as e:
                 log.warning(kv("renew_failed", error=where(e)[0]))
 
-    async def renew_soon(self, timeout=10.0):
-        """A renewal now, so the checkpoint names the object about to be read."""
-        self.renewed.clear()
-        self.renew_now.set()
-        try:
-            await asyncio.wait_for(self.renewed.wait(), timeout)
-        except asyncio.TimeoutError:
-            pass
-
     async def renew_once(self, deadline=None):
         async with self.renew_lock:
-            checkpoint = {"reading": sorted(self.reading), "attempt": self.attempt}
-            ans = await self.w.call("sys_post_partition_renew", deadline=deadline, v_progress=self.progress(),
-                                    v_checkpoint=checkpoint, **self._qkey())
-            self.renewed.set()
+            progress = self.progress()
+            try:
+                ans = await self.w.call("sys_post_partition_renew", deadline=deadline, v_progress=progress,
+                                        v_checkpoint={"attempt": self.attempt}, **self._qkey())
+            except Refused as e:
+                if e.hint != "progress_invalid" or "in_hand" not in progress:
+                    raise
+                # a database before the edition that keeps in_hand (note 2026-49-162) takes counts only: sent without it
+                # from now on, until the worker starts again
+                log.warning(kv("in_hand_not_taken", run_id=self.run_id, hint=e.hint))
+                self.w.in_hand_taken = False
+                progress.pop("in_hand", None)
+                ans = await self.w.call("sys_post_partition_renew", deadline=deadline, v_progress=progress,
+                                        v_checkpoint={"attempt": self.attempt}, **self._qkey())
+            if "in_hand" in progress:
+                self.w.in_hand_taken = True
         ans = ans or {}
         if not ans.get("held"):
             self.lost()
@@ -5046,16 +6559,10 @@ class QueueRun(object):
         return ans
 
     # ---------------------------------------------------------------- hand-ins
-    def due(self):
-        if not self.pending:
-            return False
-        return (len(self.pending) >= BATCH_OBJECTS or self.pending_parts >= PARTS_PER_CALL
-                or time.monotonic() - self.last_handin >= BATCH_SEC)
-
     def _calls(self, batch):
         """The batch as calls of at most BATCH_OBJECTS objects and PARTS_PER_CALL parts in all (db 2026-48-02:
-        10,000 and 50,000); an object with more parts than a call holds goes over several, parts_final false
-        on all but the last."""
+        10,000 and 50,000); an element with more parts than a call holds goes over several, parts_final false on all
+        but its last, whose parts_final is the element's own (false for a piece of an object still in hand)."""
         limit = max(1, BATCH_OBJECTS)
         per_call_parts = max(1, PARTS_PER_CALL)
         calls = []
@@ -5077,38 +6584,90 @@ class QueueRun(object):
             for i, chunk in enumerate(chunks):
                 piece = dict(e)
                 piece["parts"] = chunk
-                piece["parts_final"] = (i == len(chunks) - 1)
+                piece["parts_final"] = e.get("parts_final", True) if i == len(chunks) - 1 else False
                 calls.append([piece])
         if cur:
             calls.append(cur)
         return calls
 
     async def flush(self, deadline=None):
-        """Renew first; not held, the batch is dropped and its working files removed."""
-        if not self.pending:
-            return True
-        batch, self.pending = self.pending, []
-        self.pending_parts = 0
-        ans = await self.renew_once(deadline=deadline)
-        if not ans.get("held"):
-            self.drop(batch)
-            return False
-        calls = self._calls(batch)
-        for i, elements in enumerate(calls):
-            ok = await self.handin(elements, deadline=deadline)
-            if not ok:
-                for rest in calls[i + 1:]:
-                    self.drop(rest)
+        """One hand-in: what finished, and what is ready of every object in hand. Renew first; not held, the batch is
+        dropped and its working files removed. One at a time."""
+        async with self.flush_lock:
+            batch, self.pending = self.pending, []
+            self.pending_parts = 0
+            if self.end not in ("held_lost", "set_aside"):
+                for ih in list(self.inhand.values()):
+                    if ih.lost or ih.try_no is None or ih.ctx.shared.get("content") is None:
+                        continue
+                    pieces = ih.ctx.take_ready()
+                    if pieces:
+                        batch.append(self.piece(ih, pieces))
+            if not batch:
+                return True
+            ans = await self.renew_once(deadline=deadline)
+            if not ans.get("held"):
+                self.drop(batch)
                 return False
-        self.last_handin = time.monotonic()
-        return True
+            # case 3: an object is announced before its first piece
+            keep = []
+            for e in batch:
+                if e.get("parts_final") is False and e["location_id"] not in self.announced:
+                    ih = self.inhand.get(e["location_id"])
+                    if not await self.announce(ih if ih is not None else e["location_id"]):
+                        self.drop([e])
+                        continue
+                keep.append(e)
+            batch = keep
+            calls = self._calls(batch)
+            for i, elements in enumerate(calls):
+                ok = await self.handin(elements, deadline=deadline)
+                if not ok:
+                    for rest in calls[i + 1:]:
+                        self.drop(rest)
+                    return False
+            self.last_handin = time.monotonic()
+            return True
 
     async def handin(self, elements, deadline=None):
+        """sys_post_scan_batch. A call lost once is sent again; lost twice for one object, the object is reported lost
+        and the queue goes on (contract 2026.48.60.25 §2.6); the same hand-in timing out three times running sets the
+        queue aside (note 2026-49-117, ruling 1). A database that restarted meanwhile didn't lose the call."""
         tries = 0
+        lost = 0
         while True:
+            await self.w.wait_db(deadline)
+            started = self.w.db.server_start
             try:
-                ans = await self.w.call("sys_post_scan_batch", deadline=deadline, v_objects=elements, **self._key())
+                ans = await self.w.db.call("sys_post_scan_batch", v_objects=elements, **self._key())
                 break
+            except DbAway as e:
+                self.w.db_lost()
+                if e.kind == "crash":
+                    continue
+                await self.w.wait_db(deadline)
+                if self.w.db.server_start != started:
+                    lost = 0
+                    continue
+                lost += 1
+                log.warning(kv("handin_lost", run_id=self.run_id, partition_id=self.partition_id, kind=e.kind, times=lost,
+                               objects=len(elements)))
+                locs = set(el.get("location_id") for el in elements)
+                if lost == 2 and len(locs) == 1:
+                    await self.report_lost(next(iter(locs)), e.kind)
+                    self.drop(elements)
+                    return True
+                if lost >= HANDIN_TIMEOUTS_ALLOWED:
+                    self.set_aside("scan_batch", e.kind)
+                    self.drop(elements)
+                    return False
+                continue
+            except ContractBroken:
+                self.w.contract_broken()
+                continue
+            except NotService:
+                self.w.fatal_not_service()
+                raise Shutdown()
             except Refused as e:
                 tries += 1
                 if e.hint != "objects_invalid" or tries >= 3:
@@ -5144,6 +6703,23 @@ class QueueRun(object):
                     became_skipped_parts=len(ans.get("became_skipped_parts") or ()), refused_parts=len(ans.get("refused_parts") or ())))
         return True
 
+    async def report_lost(self, loc, kind):
+        """sys_post_object_lost: the object is charged one try alone and comes back as a suspect; the queue goes on."""
+        ih = self.inhand.get(loc)
+        if ih is not None:
+            ih.lost = True
+            ih.ctx.shared["cancel"] = True
+        try:
+            ans = await self.w.call("sys_post_object_lost", v_location_id=loc, v_kind=kind, **self._qkey()) or {}
+        except Refused as e:
+            log.warning(kv("object_lost_refused", run_id=self.run_id, location_id=loc, hint=e.hint))
+            return
+        if ans.get("held") is False:
+            self.lost()
+            return
+        log.warning(kv("object_lost_reported", run_id=self.run_id, location_id=loc, kind=kind, charged=ans.get("charged"),
+                       failed=ans.get("failed"), tries=ans.get("tries")))
+
     def _replace_refused(self, elements, detail):
         """objects_invalid: each element named is sent again as failed (handin_refused), its working files
         removed; the rest are sent as they were."""
@@ -5164,6 +6740,8 @@ class QueueRun(object):
                 self._remove_files(e)
                 log.warning(kv("element_refused", run_id=self.run_id, location_id=e.get("location_id"), problem=bad[i]))
                 f = object_element(e.get("location_id"), _failed(reason("handin_refused", problem=bad[i])))
+                if e.get("try") is not None:
+                    f["try"] = e["try"]
                 out.append(f)
             else:
                 out.append(e)
@@ -5184,52 +6762,76 @@ class QueueRun(object):
         for e in elements:
             self._remove_files(e)
 
-    # ---------------------------------------------------------------- the fingerprint lookup
+    # ---------------------------------------------------------------- the fingerprint lookup, in batches
     def lookup(self, sha256, ctx):
-        """From a reading thread: the installation's answer for a fingerprint, or None. Waits for the
-        database, but never past a stop."""
-        loop = self.w.loop
-        fut = asyncio.run_coroutine_threadsafe(self._known(sha256), loop)
+        """From a reading thread (what is contained in an object): the installation's answer for a fingerprint, or
+        None. It goes at once, with whatever else is asked. Waits for the database, but never past a stop."""
+        fut = asyncio.run_coroutine_threadsafe(self.ask(sha256, urgent=True), self.w.loop)
         while True:
             try:
                 return fut.result(timeout=0.25)
             except concurrent.futures.TimeoutError:
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or ctx.shared.get("cancel"):
                     fut.cancel()
                     raise Stopped()
             except concurrent.futures.CancelledError:
                 raise Stopped()
 
-    async def _known(self, sha256):
+    async def ask(self, sha256, urgent=False):
+        """A fingerprint's answer. The queue's own objects wait a little for others (note 2026-49-117, ruling 3): the
+        call goes at 1,000, when no first pass is under way, or after LOOKUP_LINGER_SEC. What is contained in an
+        object goes at once."""
         fut = asyncio.get_running_loop().create_future()
-        self.known_queue.append((sha256, fut))
-        if self.known_task is None or self.known_task.done():
-            self.known_task = asyncio.ensure_future(self._known_drain())
+        self.lookups.append((sha256, fut, urgent, time.monotonic()))
+        self.lookup_wake.set()
         return await fut
 
-    async def _known_drain(self):
-        """Every fingerprint asked meanwhile goes in one call, up to 1,000."""
-        while self.known_queue:
-            await asyncio.sleep(0)
-            items = self.known_queue[:1000]
-            del self.known_queue[:1000]
-            shas = sorted(set(s for s, _f in items))
-            answer = {}
-            try:
-                # db 2026-48-02: {held: true, known: [{sha256, object_id, extracted, why, scan_version}]} or {held: false, why: not_held}
-                ans = await self.w.call("sys_get_known_content", v_sha256=shas, **self._key()) or {}
-                if ans.get("held") is False:
-                    self.lost()
-                for r in ans.get("known") or ():
-                    if isinstance(r, dict) and r.get("sha256"):
-                        answer[str(r["sha256"]).lower()] = r
-            except Refused as e:
-                log.warning(kv("lookup_refused", run_id=self.run_id, hint=e.hint))
-            except Exception as e:
-                log.warning(kv("lookup_failed", run_id=self.run_id, error=where(e)[0]))
-            for s, f in items:
-                if not f.done():
-                    f.set_result(answer.get(s))
+    async def lookup_loop(self):
+        while not self.finished:
+            if not self.lookups:
+                self.lookup_wake.clear()
+                await self.lookup_wake.wait()
+                continue
+            urgent = any(x[2] for x in self.lookups)
+            waited = time.monotonic() - self.lookups[0][3]
+            if not urgent and len(self.lookups) < 1000 and self.hashing > 0 and waited < LOOKUP_LINGER_SEC:
+                self.lookup_wake.clear()
+                try:
+                    await asyncio.wait_for(self.lookup_wake.wait(), LOOKUP_LINGER_SEC - waited)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            items = self.lookups[:1000]
+            del self.lookups[:1000]
+            await self._lookup_call(items)
+
+    async def _lookup_call(self, items):
+        shas = sorted(set(x[0] for x in items))
+        answer = {}
+        try:
+            # db 2026-48-02: {held: true, known: [{sha256, object_id, extracted, why, scan_version}]} or {held: false, why: not_held}
+            ans = await self.w.call("sys_get_known_content", v_sha256=shas, **self._key()) or {}
+            if ans.get("held") is False:
+                self.lost()
+            for r in ans.get("known") or ():
+                if isinstance(r, dict) and r.get("sha256"):
+                    answer[str(r["sha256"]).lower()] = r
+        except Refused as e:
+            log.warning(kv("lookup_refused", run_id=self.run_id, hint=e.hint))
+        except Shutdown:
+            pass
+        except Exception as e:
+            log.warning(kv("lookup_failed", run_id=self.run_id, error=where(e)[0]))
+        for x in items:
+            if not x[1].done():
+                x[1].set_result(answer.get(x[0]))
+
+    def _answer_lookups(self):
+        """At the end: every lookup still waiting is answered 'not known', so nothing waits on it."""
+        items, self.lookups = self.lookups, []
+        for x in items:
+            if not x[1].done():
+                x[1].set_result(None)
 
     def cleanup(self):
         if self.conns is not None:
@@ -5288,12 +6890,67 @@ def create_app(worker):
     return app
 
 
+def _cgroup_cpu_limit(root="/sys/fs/cgroup"):
+    """The container's CPU limit in processors (quota over period), or None where none is set. cgroup v2: cpu.max of the
+    process's cgroup and every cgroup above it, the smallest; cgroup v1: cpu.cfs_quota_us over cpu.cfs_period_us."""
+    limits = []
+    try:
+        rel = ""
+        with open("/proc/self/cgroup") as fh:
+            for line in fh:
+                if line.startswith("0::"):
+                    rel = line[3:].strip()
+        parts = [p for p in rel.split("/") if p]
+        dirs = [os.path.join(root, *parts[:i]) for i in range(len(parts), -1, -1)]
+        for d in dirs:
+            try:
+                with open(os.path.join(d, "cpu.max")) as fh:
+                    quota, period = (fh.read().split() + ["100000"])[:2]
+            except OSError:
+                continue
+            if quota != "max" and int(period) > 0:
+                limits.append(int(quota) / int(period))
+    except (OSError, ValueError):
+        pass
+    if not limits:
+        try:
+            with open(os.path.join(root, "cpu", "cpu.cfs_quota_us")) as fh:
+                quota = int(fh.read().strip())
+            with open(os.path.join(root, "cpu", "cpu.cfs_period_us")) as fh:
+                period = int(fh.read().strip())
+            if quota > 0 and period > 0:
+                limits.append(quota / period)
+        except (OSError, ValueError):
+            pass
+    return min(limits) if limits else None
+
+
+def processors_seen(cgroup_root="/sys/fs/cgroup"):
+    """How many processors the worker may use (note 2026-49-185 §3.3): its affinity, and the container's CPU limit where
+    one is set, rounded up. {processors, affinity, cpu_limit}."""
+    try:
+        affinity = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        affinity = os.cpu_count() or 1
+    limit = _cgroup_cpu_limit(cgroup_root)
+    processors = affinity if limit is None else max(1, min(affinity, int(math.ceil(limit - 1e-9))))
+    return {"processors": processors, "affinity": affinity, "cpu_limit": round(limit, 2) if limit is not None else None}
+
+
+def log_start(settings, seen=None):
+    """The start line, with the processors the worker may use; one warning beside it when DS_SCAN_THREADS is above them."""
+    seen = seen if seen is not None else processors_seen()
+    log.info(kv("starting", worker=WORKER_TYPE, version=VERSION, connect=lib_version(), python=sys.version.split()[0],
+                standard=STANDARD.replace(" ", "_"), **seen, **settings.summary()))
+    if settings.threads > seen["processors"]:
+        log.warning(kv("threads_above_processors", threads=settings.threads, processors=seen["processors"]))
+
+
 def serve(settings):
     """Runs the service until SIGTERM. Returns the process's exit code."""
     import uvicorn
     setup_logging(settings)
-    log.info(kv("starting", worker=WORKER_TYPE, version=VERSION, connect=lib_version(), python=sys.version.split()[0],
-                standard=STANDARD.replace(" ", "_"), **settings.summary()))
+    log_start(settings)
     holder = {}
 
     def request_exit(code):

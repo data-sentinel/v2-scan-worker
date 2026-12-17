@@ -1,0 +1,5 @@
+# Data Sentinel Vantage V2 scan worker 2026.49.4 - scan's own library, installed from wheels/ with its hash (note
+# 2026-49-180 §3). linux/amd64 only: the Dockerfile installs it there and nowhere else. Its source and how to build it
+# again: ds_rows/BUILD.md.
+ds_rows==2026.49.3 \
+    --hash=sha256:aa8ae04a29b554e559c950f030cce0ac450fb92aabd12e5f21c32bbbb490780b
