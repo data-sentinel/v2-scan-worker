@@ -1,60 +1,251 @@
 {
   "format": 1,
   "versions": [
-    {"version": "2026.49.5", "date": "2026-12-16",
-     "notes": [
-       {"kind": "new", "text": {"en": "Scan measures how quickly each data source answers it, from the time to the first byte or row to the bytes, rows and connections, and reports the totals at the end of each queue."}},
-       {"kind": "new", "text": {"en": "An object that holds more than 200,000 contained objects is marked failed with a reason that says so, and scan stops reading it."}},
-       {"kind": "changed", "text": {"en": "By default a scan worker reads two objects at a time, which keeps its memory within the plan for its container."}},
-       {"kind": "new", "text": {"en": "A scan worker that is stopped reads Stopped on the Workers page at once, and its queue can be taken by another worker straight away."}},
-       {"kind": "new", "text": {"en": "While a scan worker starts, its page says what it is loading and how far it has got."}},
-       {"kind": "new", "text": {"en": "The scan worker's release notes are shown under Release notes."}}
-     ]},
-    {"version": "2026.49.4", "date": "2026-12-16",
-     "notes": [
-       {"kind": "changed", "text": {"en": "An archive inside another object is stored only once its last entry has been read, so an archive that fails part way leaves none of its entries behind."}},
-       {"kind": "fixed", "text": {"en": "A delimited file holding characters that are newer than the rest of the product understands is read the careful way, so its results are the same as before."}},
-       {"kind": "new", "text": {"en": "A scan worker's log says how many processors it may use, and warns when it is set to read more objects at a time than that."}}
-     ]},
-    {"version": "2026.49.3", "date": "2026-12-15",
-     "notes": [
-       {"kind": "changed", "text": {"en": "Delimited files and workbooks are scanned several times faster, with the same results as before."}},
-       {"kind": "changed", "text": {"en": "A delimited file or workbook that the faster way can't read exactly is read the careful way, whole, so nothing is guessed."}}
-     ]},
-    {"version": "2026.49.2", "date": "2026-12-14",
-     "notes": [
-       {"kind": "changed", "text": {"en": "A very large object is stored a piece at a time while it is read, so a scan worker's memory stays level and a run's page shows how far it has got."}},
-       {"kind": "fixed", "text": {"en": "An object that stops a scan worker three times is marked failed on its own, and the rest of the queue goes on."}}
-     ]},
-    {"version": "2026.49.1", "date": "2026-12-09",
-     "notes": [
-       {"kind": "changed", "text": {"en": "Delimited files, tables, text files and workbooks are scanned faster, with the same results as before."}},
-       {"kind": "new", "text": {"en": "A scan worker's page shows its report: what it was given at start and what it can read."}}
-     ]},
-    {"version": "2026.48.5", "date": "2026-11-25",
-     "notes": [
-       {"kind": "new", "text": {"en": "Sensitivity labels set on Office documents and PDFs are recorded with the object."}},
-       {"kind": "new", "text": {"en": "Content that is already held is read again when classification asks for it."}}
-     ]},
-    {"version": "2026.48.4", "date": "2026-11-25",
-     "notes": [
-       {"kind": "new", "text": {"en": "Document properties such as the title, the author and the dates are recorded for Office documents and PDFs."}},
-       {"kind": "changed", "text": {"en": "A container that is already held is read again only when some of its contained objects were never read."}},
-       {"kind": "fixed", "text": {"en": "Scanning a file no longer changes when it was last opened, where the data source is mounted read-only."}}
-     ]},
-    {"version": "2026.48.3", "date": "2026-11-24",
-     "notes": [
-       {"kind": "changed", "text": {"en": "An idle scan worker takes new work as soon as a run is queued, instead of at its next look."}},
-       {"kind": "fixed", "text": {"en": "Contained objects with very long names or paths are stored within the database's limits instead of being refused."}}
-     ]},
-    {"version": "2026.48.2", "date": "2026-11-24",
-     "notes": [
-       {"kind": "new", "text": {"en": "When a scan worker starts, its log first lists the settings, secrets and folders it was given, without showing any secret or connection value."}}
-     ]},
-    {"version": "2026.48.1", "date": "2026-11-23",
-     "notes": [
-       {"kind": "new", "text": {"en": "Scan reads the files of a folder data source and the tables of a PostgreSQL data source, and records each object's fingerprint, type and size."}},
-       {"kind": "new", "text": {"en": "Archives, Office documents, PDFs, workbooks and delimited files are opened, and what they hold is listed as contained objects."}}
-     ]}
+    {
+      "version": "2026.49.6",
+      "date": "2026-12-21",
+      "notes": [
+        {
+          "kind": "new",
+          "text": {
+            "en": "A list of records in a JSON or JSON Lines file, whose values are text, numbers, true, false or null, is read as a table: one row a record, one column a key."
+          }
+        },
+        {
+          "kind": "changed",
+          "text": {
+            "en": "Content this build already read and found nothing to extract in is not read again by every run, and a queue's log says how many were left unread for that reason."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "Each run has a log folder of its own, with one file for each scan worker's queue, so a run's lines are found without searching a worker's whole log."
+          }
+        },
+        {
+          "kind": "fixed",
+          "text": {
+            "en": "A run stopped inside a large archive is released within the stop's ten seconds, even when the database is slow to take what was read."
+          }
+        },
+        {
+          "kind": "changed",
+          "text": {
+            "en": "What scan measures of a data source counts an object's first read as soon as it ends, so a large object in hand shows on the run's page while it is read."
+          }
+        }
+      ]
+    },
+    {
+      "version": "2026.49.5",
+      "date": "2026-12-16",
+      "notes": [
+        {
+          "kind": "new",
+          "text": {
+            "en": "Scan measures how quickly each data source answers it, from the time to the first byte or row to the bytes, rows and connections, and reports the totals at the end of each queue."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "An object that holds more than 200,000 contained objects is marked failed with a reason that says so, and scan stops reading it."
+          }
+        },
+        {
+          "kind": "changed",
+          "text": {
+            "en": "By default a scan worker reads two objects at a time, which keeps its memory within the plan for its container."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "A scan worker that is stopped reads Stopped on the Workers page at once, and its queue can be taken by another worker straight away."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "While a scan worker starts, its page says what it is loading and how far it has got."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "The scan worker's release notes are shown under Release notes."
+          }
+        }
+      ]
+    },
+    {
+      "version": "2026.49.4",
+      "date": "2026-12-16",
+      "notes": [
+        {
+          "kind": "changed",
+          "text": {
+            "en": "An archive inside another object is stored only once its last entry has been read, so an archive that fails part way leaves none of its entries behind."
+          }
+        },
+        {
+          "kind": "fixed",
+          "text": {
+            "en": "A delimited file holding characters that are newer than the rest of the product understands is read the careful way, so its results are the same as before."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "A scan worker's log says how many processors it may use, and warns when it is set to read more objects at a time than that."
+          }
+        }
+      ]
+    },
+    {
+      "version": "2026.49.3",
+      "date": "2026-12-15",
+      "notes": [
+        {
+          "kind": "changed",
+          "text": {
+            "en": "Delimited files and workbooks are scanned several times faster, with the same results as before."
+          }
+        },
+        {
+          "kind": "changed",
+          "text": {
+            "en": "A delimited file or workbook that the faster way can't read exactly is read the careful way, whole, so nothing is guessed."
+          }
+        }
+      ]
+    },
+    {
+      "version": "2026.49.2",
+      "date": "2026-12-14",
+      "notes": [
+        {
+          "kind": "changed",
+          "text": {
+            "en": "A very large object is stored a piece at a time while it is read, so a scan worker's memory stays level and a run's page shows how far it has got."
+          }
+        },
+        {
+          "kind": "fixed",
+          "text": {
+            "en": "An object that stops a scan worker three times is marked failed on its own, and the rest of the queue goes on."
+          }
+        }
+      ]
+    },
+    {
+      "version": "2026.49.1",
+      "date": "2026-12-09",
+      "notes": [
+        {
+          "kind": "changed",
+          "text": {
+            "en": "Delimited files, tables, text files and workbooks are scanned faster, with the same results as before."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "A scan worker's page shows its report: what it was given at start and what it can read."
+          }
+        }
+      ]
+    },
+    {
+      "version": "2026.48.5",
+      "date": "2026-11-25",
+      "notes": [
+        {
+          "kind": "new",
+          "text": {
+            "en": "Sensitivity labels set on Office documents and PDFs are recorded with the object."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "Content that is already held is read again when classification asks for it."
+          }
+        }
+      ]
+    },
+    {
+      "version": "2026.48.4",
+      "date": "2026-11-25",
+      "notes": [
+        {
+          "kind": "new",
+          "text": {
+            "en": "Document properties such as the title, the author and the dates are recorded for Office documents and PDFs."
+          }
+        },
+        {
+          "kind": "changed",
+          "text": {
+            "en": "A container that is already held is read again only when some of its contained objects were never read."
+          }
+        },
+        {
+          "kind": "fixed",
+          "text": {
+            "en": "Scanning a file no longer changes when it was last opened, where the data source is mounted read-only."
+          }
+        }
+      ]
+    },
+    {
+      "version": "2026.48.3",
+      "date": "2026-11-24",
+      "notes": [
+        {
+          "kind": "changed",
+          "text": {
+            "en": "An idle scan worker takes new work as soon as a run is queued, instead of at its next look."
+          }
+        },
+        {
+          "kind": "fixed",
+          "text": {
+            "en": "Contained objects with very long names or paths are stored within the database's limits instead of being refused."
+          }
+        }
+      ]
+    },
+    {
+      "version": "2026.48.2",
+      "date": "2026-11-24",
+      "notes": [
+        {
+          "kind": "new",
+          "text": {
+            "en": "When a scan worker starts, its log first lists the settings, secrets and folders it was given, without showing any secret or connection value."
+          }
+        }
+      ]
+    },
+    {
+      "version": "2026.48.1",
+      "date": "2026-11-23",
+      "notes": [
+        {
+          "kind": "new",
+          "text": {
+            "en": "Scan reads the files of a folder data source and the tables of a PostgreSQL data source, and records each object's fingerprint, type and size."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "Archives, Office documents, PDFs, workbooks and delimited files are opened, and what they hold is listed as contained objects."
+          }
+        }
+      ]
+    }
   ]
 }

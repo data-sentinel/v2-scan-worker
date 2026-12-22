@@ -54,6 +54,7 @@ import asyncio
 import base64
 import codecs
 import collections
+import contextvars
 import csv
 import datetime as dt
 import hashlib
@@ -82,11 +83,11 @@ import ds_connect_lib
 # ===========================================================================
 # 1. VERSIONS, SETTINGS, LOGGING, CATALOGS
 # ===========================================================================
-VERSION = "2026.49.5"
+VERSION = "2026.49.6"
 WORKER_TYPE = "scan"
 STAGE = "scan"
-STANDARD = "worker-core-standard 2026-48-37, with the changes of 2026-49-105 and 2026-49-187"
-STANDARD_EDITION = "2026-49-187"
+STANDARD = "worker-core-standard 2026-48-37, with the changes of 2026-49-105, 2026-49-187 and 2026-49-222"
+STANDARD_EDITION = "2026-49-222"
 
 # what this worker can read, by data source type; the capabilities are these, less any whose driver
 # the image lacks (ds_connect_lib.types()) or, for directory, when no file roots are set
@@ -106,6 +107,7 @@ IN_HAND_CONTRACT = (2026, 48, 60, 30)   # the edition whose check-in says it kee
 LOOKUP_AHEAD = 64                  # objects fingerprinted ahead of their reading, so their known-content lookups go together
 LOOKUP_LINGER_SEC = 0.05           # a lookup waits at most this long for others to go with it
 HANDIN_TIMEOUTS_ALLOWED = 3        # the same hand-in timing out this many times running sets the queue aside (note 2026-49-117)
+STOP_RELEASE_MARGIN_SEC = 2.0      # what a stop keeps of its 10 s, after a hand-in, for the renewal and the release
 STOP_LIMIT_SEC = 10.0              # scan's stop limit (architect note 2026-48-10 §3)
 SIGTERM_LIMIT_SEC = 30.0           # the standard's SIGTERM allowance
 RECONNECT_MAX_SEC = 30.0
@@ -228,6 +230,7 @@ class Settings(object):
 
         self.poll_sec = self._int("DS_POLL_SEC", 5, 1, 20)
         self.log_dir = (env.get("DS_LOG_DIR") or "/mnt/logs").strip()
+        self.log_run_days = self._int("DS_LOG_RUN_DAYS", 30, 0, 3650)   # standard 2026-49-222 §1.5: 0 keeps them
         self.log_level = (env.get("DS_LOG_LEVEL") or "info").strip().lower()
         if self.log_level not in ("debug", "info", "warning", "error"):
             raise SettingsError("DS_LOG_LEVEL", "must be debug, info, warning or error")
@@ -338,7 +341,7 @@ class Settings(object):
                 "archive_entry_max_mb": self.archive_entry_max_mb, "archive_max_entries": self.archive_max_entries,
                 "archive_max_ratio": self.archive_max_ratio, "archive_ratio_min_mb": self.archive_ratio_min_mb,
                 "scan_tmp_max_mb": self.scan_tmp_max_mb, "object_max_mb": self.object_max_mb,
-                "work_min_free_mb": self.work_min_free_mb, "log_level": self.log_level}
+                "work_min_free_mb": self.work_min_free_mb, "log_level": self.log_level, "log_run_days": self.log_run_days}
 
 
 def _contract_numbers(text):
@@ -408,6 +411,7 @@ SETTINGS_SPEC = (
     ("DS_DB_PASSWORD_FILE", "path", lambda env: ((env.get("DS_SECRETS_DIR") or "/run/secrets").rstrip("/") or "") + "/sentinel_worker_password"),
     ("DS_POLL_SEC", "value", "5"),
     ("DS_LOG_DIR", "dir_write", "/mnt/logs"),
+    ("DS_LOG_RUN_DAYS", "value", "30"),
     ("DS_LOG_LEVEL", "value", "info"),
     ("DS_FILE_ROOTS", "dirs_read", None),
     ("DS_CA_BUNDLE", "path", None),
@@ -651,8 +655,116 @@ log = logging.getLogger("ds_scan")
 LOG_FORMAT = "%(asctime)s|%(levelname)s|%(message)s"
 
 
+# ---------------------------------------------------------------------------
+# A worker's log is broken by run (standard 2026-49-222 §1): a queue's lines go to its own file,
+# <log dir>/run_<run_id>/<service>_queue_<partition_id>.log; the worker's own file keeps what belongs to no run, the
+# two lines a queue gives it, and every line at WARNING or above. Stdout gets every line. A line belongs to the queue
+# whose context it is written in: the queue's task and its tasks, and the reading threads, which take the context of
+# whoever handed them the work (_ContextExecutor).
+# ---------------------------------------------------------------------------
+_QUEUE_LOG = contextvars.ContextVar("ds_scan_queue_log", default=None)
+
+
+class QueueLog(object):
+    """One queue's file. Opened at the claim, closed at the queue's end; a later attempt adds to it."""
+
+    def __init__(self, settings, run_id, partition_id):
+        self.run_id = int(run_id)
+        self.partition_id = int(partition_id)
+        self.folder = "run_%d" % self.run_id
+        self.rel = "%s/%s_queue_%d.log" % (self.folder, settings.service, self.partition_id)
+        self.path = os.path.join(settings.log_dir, self.folder, "%s_queue_%d.log" % (settings.service, self.partition_id))
+        self.lock = threading.Lock()
+        self.fh = None
+
+    def open(self):
+        """Raises OSError, with the step that failed in its .step: create (the run's folder) or open (the file)."""
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        except OSError as e:
+            e.step = "create"
+            raise
+        try:
+            self.fh = open(self.path, "a", encoding="utf-8")
+        except OSError as e:
+            e.step = "open"
+            raise
+
+    def write(self, text):
+        with self.lock:
+            if self.fh is not None:
+                self.fh.write(text + "\n")
+                self.fh.flush()
+
+    def close(self):
+        with self.lock:
+            if self.fh is not None:
+                try:
+                    self.fh.close()
+                finally:
+                    self.fh = None
+
+
+class _QueueLogHandler(logging.Handler):
+    """Writes a line to the file of the queue it is written for, if any."""
+
+    def emit(self, record):
+        ql = _QUEUE_LOG.get()
+        if ql is None:
+            return
+        try:
+            ql.write(self.format(record))
+        except Exception:
+            pass
+
+
+class _OwnLogFilter(logging.Filter):
+    """The worker's own file: what belongs to no queue, and any line at WARNING or above."""
+
+    def filter(self, record):
+        return _QUEUE_LOG.get() is None or record.levelno >= logging.WARNING
+
+
+class _ContextExecutor(ThreadPoolExecutor):
+    """A reading thread works in the context of the queue that gave it the work, so its lines go to that queue's file."""
+
+    def submit(self, fn, *args, **kwargs):
+        return super().submit(contextvars.copy_context().run, fn, *args, **kwargs)
+
+
+def remove_old_run_logs(settings, now=None):
+    """Standard 2026-49-222 §1.5: this worker's own run files older than DS_LOG_RUN_DAYS, and a run's folder left empty.
+    Never a file it didn't write (another worker's, by its name). Returns how many files went."""
+    days = settings.log_run_days
+    if not days or not settings.log_dir or not os.path.isdir(settings.log_dir):
+        return 0
+    limit = (now if now is not None else time.time()) - days * 86400
+    mine = re.compile(r"^%s_queue_\d+\.log$" % re.escape(settings.service))
+    removed = 0
+    try:
+        names = os.listdir(settings.log_dir)
+    except OSError:
+        return 0
+    for name in names:
+        folder = os.path.join(settings.log_dir, name)
+        if not re.match(r"^run_\d+$", name) or not os.path.isdir(folder):
+            continue
+        try:
+            for f in os.listdir(folder):
+                p = os.path.join(folder, f)
+                if mine.match(f) and os.path.isfile(p) and os.stat(p).st_mtime < limit:
+                    os.remove(p)
+                    removed += 1
+            if not os.listdir(folder):
+                os.rmdir(folder)
+        except OSError:
+            continue
+    return removed
+
+
 def setup_logging(settings):
-    """One format, to stdout always and to <log dir>/<service>.log when the folder is there."""
+    """One format, to stdout always and to <log dir>/<service>.log when the folder is there; a queue's lines to its
+    run's file (standard 2026-49-222)."""
     level = getattr(logging, settings.log_level.upper(), logging.INFO)
     fmt = logging.Formatter(LOG_FORMAT)
     for h in list(log.handlers):
@@ -668,9 +780,13 @@ def setup_logging(settings):
         try:
             fh = logging.FileHandler(os.path.join(settings.log_dir, settings.service + ".log"), mode="a", encoding="utf-8")
             fh.setFormatter(fmt)
+            fh.addFilter(_OwnLogFilter())
             log.addHandler(fh)
         except OSError:
             pass
+    qh = _QueueLogHandler()
+    qh.setFormatter(fmt)
+    log.addHandler(qh)
     log.setLevel(level)
     log.propagate = False
     # the libraries' own loggers: warnings only, through the same handlers, never a request line
@@ -1451,7 +1567,7 @@ class SourceClock(object):
     """One object's first read from its source, as its reader times it (note 2026-49-210 §3.1): the open and every
     read of the fingerprint pass, or a table's statements and fetches. Seconds and counts only; one reader writes it."""
 
-    __slots__ = ("begun", "first_byte", "wait", "flow", "bytes", "busy", "rows", "first_row", "table")
+    __slots__ = ("begun", "first_byte", "wait", "flow", "bytes", "busy", "rows", "first_row", "table", "counted", "taken")
 
     def __init__(self):
         self.begun = False          # a read was begun: the file opened (or its open tried), the table's query sent
@@ -1463,6 +1579,8 @@ class SourceClock(object):
         self.rows = 0
         self.first_row = None
         self.table = False
+        self.counted = False        # the read is in the queue's totals (its first pass ended, or a table's first row came)
+        self.taken = (0.0, 0.0, 0, 0)   # what of wait, flow, bytes and rows the totals already hold
 
 
 class SourceMeter(object):
@@ -1491,21 +1609,38 @@ class SourceMeter(object):
         self.first_row = [0] * n
         self.rows = 0
 
-    def object(self, clock):
-        """An object's first read, once it has ended: counted only when a read was begun."""
-        if clock is None or not clock.begun:
+    def _take(self, clock):
+        """What the clock has added since the totals last took from it. Under the lock."""
+        w, f, b, r = clock.taken
+        self.wait += clock.wait - w
+        self.flow += clock.flow - f
+        self.bytes += clock.bytes - b
+        self.rows += clock.rows - r
+        clock.taken = (clock.wait, clock.flow, clock.bytes, clock.rows)
+
+    def first_read(self, clock):
+        """An object's first read, counted when it ends, while the object is still in hand (note 2026-49-225 §3.2): a
+        file's at the end of its fingerprint pass, a table's at its first row. Its work is counted at the object's end."""
+        if clock is None or not clock.begun or clock.counted:
             return
         fb = clock.first_byte if clock.first_byte is not None else clock.wait
         with self.lock:
+            clock.counted = True
             self.reads += 1
             self.first_byte[_band(fb)] += 1
-            self.bytes += clock.bytes
-            self.flow += clock.flow
-            self.wait += clock.wait
-            self.work += max(0.0, clock.busy - clock.wait)
             if clock.table:
                 self.first_row[_band(clock.first_row if clock.first_row is not None else fb)] += 1
-                self.rows += clock.rows
+            self._take(clock)
+
+    def object(self, clock):
+        """An object's end: its first read if it wasn't counted yet, what its source gave since, and its work. A read
+        is counted only when it was begun."""
+        if clock is None or not clock.begun:
+            return
+        self.first_read(clock)
+        with self.lock:
+            self._take(clock)
+            self.work += max(0.0, clock.busy - clock.wait)
 
     def connect(self, seconds):
         with self.lock:
@@ -3239,14 +3374,239 @@ def read_delimited_fast(src, ctx, delim):
 
 
 # ---------------------------------------------------------------------------
-# 6.6 json: one row per top-level key of each record; a large or invalid file is read as text lines
+# 6.6 json: a list of flat records is a table (note 2026-49-289 §2.4); anything else one row per top-level key of
+#     each record; a large or invalid file is read as text lines
 # ---------------------------------------------------------------------------
 JSON_MAX_BYTES = 64 * _MB
+JSON_RECORDS_MAX_COLUMNS = _XLSX_COLUMN_CAP     # the keys of all records together; more, and the file is read as before
+JSON_RECORD_MAX_CHARS = 16 * _MB                # one record's text; longer, and the file is read as before
+JSON_RECORDS_CHUNK = 4 * _MB
+JSON_LINES_EXT = ("jsonl", "ndjson")
+
+
+class _NotRecords(Exception):
+    """The file isn't a list of flat records: it is read as before. Its argument is a fixed word, never a value."""
+
+
+def _json_scalar(v):
+    """A record's value as its row's text, with its kind for the column's dtype: (text, kind). A nested value isn't."""
+    if v is None:
+        return None, None
+    if v is True or v is False:
+        return ("true" if v else "false"), _T_BOOL
+    if isinstance(v, str):
+        return v, _T_STR
+    if isinstance(v, (int, float)):
+        return json.dumps(v), _T_NUM
+    raise _NotRecords("nested")
+
+
+def _json_text_reader(src):
+    """The file as text: the encoding its BOM names, else UTF-8, strictly (JSON's own rule): a file that isn't is
+    read as before."""
+    enc = _bom_encoding(src.head or b"") or "utf-8"
+    fh = src.open()
+    return fh, codecs.getincrementaldecoder("utf-8-sig" if enc == "utf-8" else enc)(errors="strict")
+
+
+def _iter_json_lines(src, ctx):
+    """JSON Lines: one object a line; blank lines are passed over."""
+    fh, dec = _json_text_reader(src)
+    try:
+        buf = ""
+        n = 0
+        eof = False
+        while not eof:
+            chunk = fh.read(JSON_RECORDS_CHUNK)
+            try:
+                text = dec.decode(chunk, final=not chunk)
+            except UnicodeDecodeError:
+                raise _NotRecords("encoding")
+            eof = not chunk
+            buf += text
+            lines = buf.split("\n")
+            buf = "" if eof else lines.pop()
+            if len(buf) > JSON_RECORD_MAX_CHARS:
+                raise _NotRecords("record_size")
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                n += 1
+                if n % 256 == 0:
+                    ctx.check()
+                if len(line) > JSON_RECORD_MAX_CHARS:
+                    raise _NotRecords("record_size")
+                try:
+                    rec = json.loads(line)
+                except (ValueError, RecursionError):
+                    raise _NotRecords("invalid")
+                if not isinstance(rec, dict):
+                    raise _NotRecords("not_an_object")
+                yield rec
+    finally:
+        fh.close()
+
+
+def _iter_json_array(src, ctx):
+    """A JSON array of objects, decoded one element at a time from 4 MB pieces, so memory holds one record at most."""
+    fh, dec = _json_text_reader(src)
+    decoder = json.JSONDecoder()
+    try:
+        state = {"buf": "", "pos": 0, "eof": False}
+
+        def more():
+            if state["eof"]:
+                return False
+            chunk = fh.read(JSON_RECORDS_CHUNK)
+            try:
+                text = dec.decode(chunk, final=not chunk)
+            except UnicodeDecodeError:
+                raise _NotRecords("encoding")
+            if not chunk:
+                state["eof"] = True
+            state["buf"] = state["buf"][state["pos"]:] + text
+            state["pos"] = 0
+            return bool(text) or not state["eof"]
+
+        def skip_ws():
+            while True:
+                buf, pos = state["buf"], state["pos"]
+                while pos < len(buf) and buf[pos] in " \t\r\n":
+                    pos += 1
+                state["pos"] = pos
+                if pos < len(buf):
+                    return buf[pos]
+                if not more():
+                    return None
+
+        if skip_ws() != "[":
+            raise _NotRecords("not_a_list")
+        state["pos"] += 1
+        first = True
+        n = 0
+        while True:
+            c = skip_ws()
+            if c is None:
+                raise _NotRecords("invalid")
+            if c == "]":
+                state["pos"] += 1
+                if skip_ws() is not None:
+                    raise _NotRecords("invalid")
+                return
+            if not first:
+                if c != ",":
+                    raise _NotRecords("invalid")
+                state["pos"] += 1
+                if skip_ws() is None:
+                    raise _NotRecords("invalid")
+            first = False
+            while True:
+                try:
+                    rec, end = decoder.raw_decode(state["buf"], state["pos"])
+                    break
+                except ValueError:
+                    if len(state["buf"]) - state["pos"] > JSON_RECORD_MAX_CHARS:
+                        raise _NotRecords("record_size")
+                    if not more():
+                        raise _NotRecords("invalid")
+                except RecursionError:
+                    raise _NotRecords("nested")
+            if not isinstance(rec, dict):
+                raise _NotRecords("not_an_object")
+            if end - state["pos"] > JSON_RECORD_MAX_CHARS:
+                raise _NotRecords("record_size")
+            state["pos"] = end
+            n += 1
+            if n % 256 == 0:
+                ctx.check()
+            yield rec
+    finally:
+        fh.close()
+
+
+def read_json_records(src, ctx, lines):
+    """A JSON array of objects, or JSON Lines, whose values are all text, numbers, true, false or null: one row a record,
+    one column a key (note 2026-49-289 §2.4). Two passes over the file, each holding one record at most: the first
+    finds the keys, in the order they first appear, and that every value is flat; the second writes the rows. A record
+    without a key has null there. Raises _NotRecords where the file isn't that, before anything is written."""
+    walk = _iter_json_lines if lines else _iter_json_array
+    keys = {}
+    records = 0
+    for rec in walk(src, ctx):
+        records += 1
+        for k, v in rec.items():
+            _json_scalar(v)
+            if k not in keys:
+                if len(keys) >= JSON_RECORDS_MAX_COLUMNS:
+                    raise _NotRecords("columns")
+                keys[k] = len(keys)
+    if not records or not keys:
+        raise _NotRecords("empty")
+    order = list(keys)
+    names = []
+    for i, k in enumerate(order):
+        name = _normalize_header(k)[:PART_NAME_MAX] if k else ""
+        names.append(name or "col_%d" % (i + 1))
+    columns = _column_names({"is_header": True, "header_candidate": names}, len(names))
+    kinds = [dict(s=0, n=0, b=0) for _ in order]
+    sink = ctx.sink(_sink_ref(ctx), "rows", "json", columns)
+    try:
+        ri = 0
+        for rec in walk(src, ctx):
+            ri += 1
+            values = [None] * len(order)
+            for k, v in rec.items():
+                text, kind = _json_scalar(v)
+                i = keys[k]
+                if text is not None:
+                    values[i] = clean_text(text)
+                    kinds[i][kind] += 1
+            sink.add_row(values, ri)
+    except _NotRecords:
+        sink.abort()
+        raise ScanFail("object_changed")        # the file changed between the two passes
+    except BaseException:
+        sink.abort()
+        raise
+    dtypes = []
+    for c in kinds:
+        filled = c["s"] + c["n"] + c["b"]
+        dtypes.append("number" if filled and c["n"] / filled >= _XLSX_DTYPE_MAJORITY else "string")
+    meta = {"json": "records", "format": "lines" if lines else "list", "records": records}
+    return read_result(True, meta=meta, sink=sink, columns=_columns_json(columns, dtypes))
+
+
+def _try_json_records(src, ctx, lines):
+    """read_json_records, or None where the file isn't a list of flat records (counted by why, for the queue's line)."""
+    try:
+        return read_json_records(src, ctx, lines)
+    except _NotRecords as e:
+        ctx.scope.note("json_not_records_" + str(e.args[0] if e.args else "other"))
+        return None
+
+
+def read_json_lines(src, ctx, ti):
+    """A .jsonl or .ndjson file: its records as rows when they are flat, otherwise text lines, as before."""
+    if ctx.scope.write:
+        out = _try_json_records(src, ctx, lines=True)
+        if out is not None:
+            return out
+    return read_text(src, ctx, ti)
 
 
 def read_json(src, ctx, ti):
     if not ctx.scope.write:
         return no_classify_result()
+    head = (src.head or b"").lstrip(b"\xef\xbb\xbf \t\r\n")
+    if head.startswith(b"["):
+        out = _try_json_records(src, ctx, lines=False)
+        if out is not None:
+            return out
+    elif head.startswith(b"{") and b"\n" in head:
+        out = _try_json_records(src, ctx, lines=True)      # JSON Lines in a .json file
+        if out is not None:
+            return out
     if src.size > JSON_MAX_BYTES:
         return read_text(src, ctx, ti, obj_type="json")
     try:
@@ -4221,8 +4581,15 @@ def read_zip(src, ctx, ti):
         return read_result(False, "container", meta={"is_container": True, "entries": len(infos)})
 
 
+def read_txt(src, ctx, ti):
+    """Text: a .jsonl or .ndjson file tries its records first (note 2026-49-289 §2.4)."""
+    if src.ext in JSON_LINES_EXT:
+        return read_json_lines(src, ctx, ti)
+    return read_text(src, ctx, ti)
+
+
 READERS = {
-    "txt": read_text,
+    "txt": read_txt,
     "csv": read_csv,
     "json": read_json,
     "xml": read_xml,
@@ -4286,11 +4653,14 @@ def skip_known(known, ti, write):
     read_again true (note 2026-48-54): read it again with its extract, or open the container, when this run writes
     extracts. Otherwise skipped as known: what was extracted, a container (its parts come from the database, ruling 6)
     and content held as no_classify_stage. Ruling 7: what wasn't extracted because an earlier build couldn't read its
-    type is read when this build can."""
+    type is read when this build can. no_extract true (contract 2026.48.60.34): this build read it again and it gave no
+    extract, so it is skipped until scan's build changes."""
     if not known:
         return False
     if known.get("read_again") is True and write:
         return False
+    if known.get("no_extract") is True:
+        return True
     if known.get("extracted") or known.get("why") in ("container", "no_classify_stage"):
         return True
     return ti.reader is None
@@ -4319,6 +4689,8 @@ def read_source(src, ctx, known=_ASK):
     if known is _ASK:
         known = _lookup(ctx, src.sha256)
     if skip_known(known, ti, ctx.scope.write):
+        if known.get("no_extract") is True and not (known.get("read_again") is True and ctx.scope.write):
+            ctx.scope.note("skipped_no_extract")     # its own count: why it wasn't read (note 2026-49-289 §2.5)
         return {"outcome": "skipped", "content": content}
     out = {"outcome": "done", "content": content}
     if ti.reader is None:
@@ -4813,6 +5185,7 @@ def scan_table_object(obj, scope, conns, ctx=None):
                     clock.wait += t2 - t
                 if clock.first_row is None:
                     clock.first_row = clock.first_byte = t2 - t_query      # a table's first byte is its first row's (or the end's)
+                    scope.source.first_read(clock)                         # counted at once; the rest at the table's end
                 else:
                     clock.flow += t2 - t
                 if not batch:
@@ -5284,6 +5657,17 @@ def check_folders(settings):
         probe(work)
     except OSError as e:
         return failed("DS_WORK_DIR", work, "write", e), removed
+    if settings.log_dir and os.path.isdir(settings.log_dir):
+        # a run's log folder can be made there (standard 2026-49-222 §1.5)
+        probe_dir = os.path.join(settings.log_dir, ".probe-run-%s" % uuid.uuid4().hex)
+        for step, act in (("create", lambda: os.makedirs(probe_dir)), ("write", lambda: probe(probe_dir))):
+            try:
+                act()
+            except OSError as e:
+                remove_tree(probe_dir)
+                return failed("DS_LOG_DIR", settings.log_dir, step, e), removed
+        remove_tree(probe_dir)
+        removed["run_logs"] = remove_old_run_logs(settings)
     limit = time.time() - STALE_RUN_FOLDER_DAYS * 86400
     prefix = ".tmp-%s-" % settings.service
     for name in names:
@@ -5320,6 +5704,7 @@ class Worker(object):
         self.contract_next = 0.0
         self.contract_tries = 0
         self.dir_problem = None         # {setting, path, step, error} while a folder can't be used
+        self.run_logs_next = time.monotonic() + 86400   # the start's check removes them first; then once a day
         self.dir_next = 0.0
         self.dir_tries = 0
         self.set_aside = None
@@ -5445,6 +5830,12 @@ class Worker(object):
                     continue
             if self.dir_problem is not None and time.monotonic() >= self.dir_next:
                 await self.check_folders()
+            if time.monotonic() >= self.run_logs_next:
+                # once a day: this worker's run files older than DS_LOG_RUN_DAYS (standard 2026-49-222 §1.5)
+                self.run_logs_next = time.monotonic() + 86400
+                n = await self.loop.run_in_executor(self.executor, remove_old_run_logs, self.s)
+                if n:
+                    log.info(kv("run_logs_removed", files=n, days=self.s.log_run_days))
             if self.db.up and not self.contract_ok and time.monotonic() >= self.contract_next:
                 try:
                     missing = await self.db.check_contract()
@@ -5477,7 +5868,8 @@ class Worker(object):
                 self.dir_problem = None
                 await self.send_report()
             else:
-                log.info(kv("start_up_cleanup", spool=removed["spool"], tmp=removed["tmp"], runs=removed["runs"]))
+                log.info(kv("start_up_cleanup", spool=removed["spool"], tmp=removed["tmp"], runs=removed["runs"],
+                            run_logs=removed.get("run_logs", 0)))
             self.dir_problem = None
             self.dir_tries = 0
             return
@@ -5699,7 +6091,7 @@ class Worker(object):
         self.wake = asyncio.Event()
         self.keeper_wake = asyncio.Event()
         self.done = asyncio.Event()
-        self.executor = ThreadPoolExecutor(max_workers=self.s.threads + 2, thread_name_prefix="scan")
+        self.executor = _ContextExecutor(max_workers=self.s.threads + 2, thread_name_prefix="scan")
         await self.check_folders()
         self.tasks.append(asyncio.ensure_future(self.keeper()))
         self.tasks.append(asyncio.ensure_future(self.heartbeat_loop()))
@@ -5942,6 +6334,7 @@ class QueueRun(object):
         self.waiting_space = False
         self.kick = asyncio.Event()     # set by a stop: every wait of the queue wakes at once
         self.source = SourceMeter(table=self.source_type == "postgres")  # what the source costs, since the claim (note 2026-49-210 §3.1)
+        self.stop_seen_at = None        # when a stop, cancel or pause was learned
 
     # ---------------------------------------------------------------- what the summary shows
     def holding(self):
@@ -5968,7 +6361,48 @@ class QueueRun(object):
                     v_attempt=self.attempt)
 
     # ---------------------------------------------------------------- the line of a queue
+    _OUTCOMES = {"completed": "completed", "stop": "stopped", "cancel": "cancelled", "pause": "paused", "sigterm": "kept",
+                 "abort": "retry", "error": "retry", "held_lost": "lost", "set_aside": "set_aside"}
+
+    def open_log(self):
+        """The queue's own file (standard 2026-49-222 §1.1), or None where the log folder isn't there. A run's folder
+        that can't be made, or a file that can't be opened, is folder_unusable: the queue's lines stay in the worker's
+        own log, nothing is lost, and the worker takes no more work until the folder can be used."""
+        if not self.s.log_dir or not os.path.isdir(self.s.log_dir):
+            return None
+        ql = QueueLog(self.s, self.run_id, self.partition_id)
+        try:
+            ql.open()
+        except OSError as e:
+            import errno as _errno
+            err = _errno.errorcode.get(getattr(e, "errno", None) or 0, type(e).__name__)
+            log.error(kv("queue_log_unusable", run_id=self.run_id, partition_id=self.partition_id, folder=ql.folder,
+                         tried=getattr(e, "step", "open"), error=err))
+            self.w.dir_problem = {"setting": "DS_LOG_DIR", "path": os.path.join(self.s.log_dir, ql.folder),
+                                  "step": getattr(e, "step", "open"), "error": err}
+            self.w.dir_next = time.monotonic() + recheck_wait(0)
+            return None
+        log.info(kv("queue_log_opened", run_id=self.run_id, partition_id=self.partition_id, file=ql.rel))
+        return ql
+
     async def run(self):
+        """The queue, its lines in its own file from the claim to its end (standard 2026-49-222)."""
+        ql = self.open_log()
+        token = _QUEUE_LOG.set(ql) if ql is not None else None
+        try:
+            if ql is not None:
+                log.info(kv("queue_log", run_id=self.run_id, stage=self.stage, partition_id=self.partition_id, attempt=self.attempt,
+                            worker=self.s.service, worker_id=self.w.worker_id, version=VERSION))
+            await self._run()
+        finally:
+            if token is not None:
+                _QUEUE_LOG.reset(token)
+            if ql is not None:
+                ql.close()
+                log.info(kv("queue_log_closed", run_id=self.run_id, partition_id=self.partition_id,
+                            outcome=self._OUTCOMES.get(self.end, self.end or "-"), **self.counts))
+
+    async def _run(self):
         log.info(kv("queue_taken", run_id=self.run_id, partition_id=self.partition_id, attempt=self.attempt, resumed=self.resumed,
                     source_type=self.source_type, full=self.full, classify=self.write,
                     classifications=_classifications_seen(self.block)))
@@ -6210,6 +6644,7 @@ class QueueRun(object):
                     self.hashing -= 1
                     self.lookup_wake.set()
                     self.slots.release()
+                    self.source.first_read(ctx.source_clock)     # the first read counts now, while the object is in hand
                 if isinstance(held, dict):
                     fields, held = held, None
                 else:
@@ -6404,6 +6839,8 @@ class QueueRun(object):
     def stop_all(self, end):
         if self.end is None:
             self.end = end
+        if self.stop_seen_at is None and self.end in ("stop", "cancel", "pause"):
+            self.stop_seen_at = time.monotonic()        # the stop's 10 seconds run from here (note 2026-49-225 §2)
         self.stop_event.set()
         self.more.set()
         self.kick.set()
@@ -6456,7 +6893,11 @@ class QueueRun(object):
     async def finish(self):
         end = self.end
         if self.inflight:
-            limit = STOP_LIMIT_SEC - 3 if end in ("stop", "cancel", "pause") else 5
+            if end in ("stop", "cancel", "pause"):
+                seen = self.stop_seen_at if self.stop_seen_at is not None else time.monotonic()
+                limit = max(0.5, seen + STOP_LIMIT_SEC - 3 - time.monotonic())
+            else:
+                limit = 5
             self._answer_lookups()
             await asyncio.wait(list(self.inflight), timeout=limit)
         if end in ("held_lost", "set_aside"):
@@ -6467,7 +6908,7 @@ class QueueRun(object):
         if end == "sigterm" and self.w.sigterm_at is not None:
             deadline = self.w.sigterm_at + SIGTERM_LIMIT_SEC - 3
         elif end in ("stop", "cancel", "pause"):
-            deadline = time.monotonic() + STOP_LIMIT_SEC
+            deadline = (self.stop_seen_at if self.stop_seen_at is not None else time.monotonic()) + STOP_LIMIT_SEC
         try:
             if self.pending:
                 await self.flush(deadline=deadline)
@@ -6629,6 +7070,28 @@ class QueueRun(object):
             self.last_handin = time.monotonic()
             return True
 
+    def stop_bound(self):
+        """At a stop, a cancel or a pause: when a hand-in must have answered, so the queue is released within the stop's
+        10 seconds (note 2026-49-225 §2). At SIGTERM: within its 30 seconds. Otherwise None, and a hand-in has the
+        call's own time-out. Each leaves STOP_RELEASE_MARGIN_SEC for the renewal and the release that follow."""
+        if self.end in ("stop", "cancel", "pause"):
+            seen = self.stop_seen_at if self.stop_seen_at is not None else time.monotonic()
+            return seen + STOP_LIMIT_SEC - STOP_RELEASE_MARGIN_SEC
+        if self.end == "sigterm" and self.w.sigterm_at is not None:
+            return self.w.sigterm_at + SIGTERM_LIMIT_SEC - 3 - STOP_RELEASE_MARGIN_SEC
+        return None
+
+    def cut_at_stop(self, elements, waited, sent):
+        """A hand-in that a stop's time ran out on: nothing of it is kept (the call, if sent, was canceled at the server
+        and its transaction rolled back), its working files go, and the queue goes on to its release. Its objects stay
+        given, to be read again by the queue's next holder."""
+        parts = sum(len(e.get("parts") or ()) for e in elements)
+        log.warning(kv("handin_cut_at_stop", run_id=self.run_id, partition_id=self.partition_id, end=self.end, objects=len(elements),
+                       parts=parts, sent=sent, waited_seconds=round(waited, 1)))
+        self.counts["cut_at_stop"] = self.counts.get("cut_at_stop", 0) + len(elements)
+        self.drop(elements)
+        return False
+
     async def handin(self, elements, deadline=None):
         """sys_post_scan_batch. A call lost once is sent again; lost twice for one object, the object is reported lost
         and the queue goes on (contract 2026.48.60.25 §2.6); the same hand-in timing out three times running sets the
@@ -6638,10 +7101,20 @@ class QueueRun(object):
         while True:
             await self.w.wait_db(deadline)
             started = self.w.db.server_start
+            bound = self.stop_bound()
+            timeout = CALL_TIMEOUT_SEC
+            if bound is not None:
+                timeout = bound - time.monotonic()
+                if timeout < 0.5:
+                    return self.cut_at_stop(elements, 0.0, sent=False)
+            t0 = time.monotonic()
             try:
-                ans = await self.w.db.call("sys_post_scan_batch", v_objects=elements, **self._key())
+                ans = await self.w.db.call("sys_post_scan_batch", timeout=timeout, v_objects=elements, **self._key())
                 break
             except DbAway as e:
+                if bound is not None and e.kind == "call_timeout":
+                    # canceled at the server by the call's own time-out; not counted toward the three (note 2026-49-225 §2)
+                    return self.cut_at_stop(elements, time.monotonic() - t0, sent=True)
                 self.w.db_lost()
                 if e.kind == "crash":
                     continue
