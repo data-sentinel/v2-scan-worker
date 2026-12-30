@@ -5,7 +5,7 @@
 # and hands in what it found through sentinel.sys_post_scan_batch. Tables are read whole on every run.
 #
 # Built to: the worker core standard 2026-48-11, architect note 2026-48-10 (rulings and the first
-# build), architect directive 2026-48-09 (what scan hands the database), ds_connect_lib 2026.47.4.
+# build), architect directive 2026-48-09 (what scan hands the database), ds_connect_lib 2026.53.3.
 #
 # Layout of this file
 #    1  versions, settings, logging, catalogs of reasons and health codes
@@ -13,12 +13,18 @@
 #    3  limits, the temporary-disk budget, spooling and hashing, the source of an object
 #    4  what a file is: sniffing from the bytes
 #    5  working files for classify
-#    6  readers: text, csv, json, xml, html, pdf, docx, pptx, xlsx, xls, zip
-#    7  the pass for one object: a file, an archive's entry, a table
+#    6  readers: text, csv, json, xml, html, pdf, docx, pptx, xlsx, xls, zip, a message
+#    7  the pass for one object: a file, an archive's entry, a table, a file of a SharePoint or a OneDrive
 #    8  the database
 #    9  the worker: check-in, heartbeat, claiming, the queue, renewals, hand-ins, stopping
 #   10  the endpoints and serve()
 #
+#__version__ = '2026.49.7'    # Microsoft's cloud (notes 2026-49-390 and 2026-49-400; contract 2026.48.60.41): the files of
+#                              SharePoint and OneDrive (section 7.4), each with its content tag, and the messages of Exchange
+#                              mailboxes (7.5); the reader of a message (6.11), for those, for .eml files on a share and for a
+#                              message attached to another; a damaged Excel 97-2003 workbook read as far as its data can be
+#                              found, and a Word or PowerPoint document with an embedded workbook no longer taken for one;
+#                              worker groups (standard 2026-49-342); connect 2026.53.3
 #__version__ = '2026.49.4'    # a ZIP inside held back until its last entry is read, failing alone with none of its entries
 #                              handed in (note 2026-49-185 §3.1); the processors the worker may use on the start line, with a
 #                              warning when DS_SCAN_THREADS is above them (§3.3); a delimited file holding a character newer
@@ -52,8 +58,10 @@
 
 import asyncio
 import base64
+import binascii
 import codecs
 import collections
+import contextlib
 import contextvars
 import csv
 import datetime as dt
@@ -68,10 +76,12 @@ import random
 import re
 import shutil
 import stat
+import struct
 import sys
 import threading
 import time
 import unicodedata
+import urllib.parse
 import uuid
 import zipfile
 import zlib
@@ -83,15 +93,18 @@ import ds_connect_lib
 # ===========================================================================
 # 1. VERSIONS, SETTINGS, LOGGING, CATALOGS
 # ===========================================================================
-VERSION = "2026.49.6"
+VERSION = "2026.49.7"
 WORKER_TYPE = "scan"
 STAGE = "scan"
-STANDARD = "worker-core-standard 2026-48-37, with the changes of 2026-49-105, 2026-49-187 and 2026-49-222"
-STANDARD_EDITION = "2026-49-222"
+STANDARD = "worker-core-standard 2026-48-37, with the changes of 2026-49-105, 2026-49-187, 2026-49-222 and 2026-49-342"
+STANDARD_EDITION = "2026-49-342"
 
 # what this worker can read, by data source type; the capabilities are these, less any whose driver
 # the image lacks (ds_connect_lib.types()) or, for directory, when no file roots are set
-SCAN_SOURCE_TYPES = ("directory", "postgres")
+DRIVE_TYPES = ("sharepoint", "onedrive")   # files of Microsoft's cloud (section 7.4)
+MAIL_TYPES = ("msoutlook",)                # its mailboxes (section 7.5)
+SCAN_SOURCE_TYPES = ("directory", "postgres") + DRIVE_TYPES + MAIL_TYPES
+CLOUD_LIBRARY = (2026, 53, 1)              # the connection library that knows which of Microsoft's clouds a tenant is in
 
 # timers (seconds). The standard's numbers; the tests shorten them by setting these attributes
 HEARTBEAT_SEC = 30.0
@@ -120,9 +133,25 @@ META_DB_TYPES_MAX = 8000           # bytes of a table's meta.db_types before the
 TABLE_PART_ROWS = 50000            # rows per working-file part
 TEXT_PART_CHARS = 64 * 1024 * 1024 # a text part is also cut at this many characters
 TABLE_FETCH_ROWS = 5000            # rows per fetch on a server-side cursor
+DRIVE_CHUNK = 1024 * 1024          # a drive's file comes in pieces of this, and a stop is looked for between them
+DRIVE_MEMORY_BYTES = 1024 * 1024   # a drive's file up to this is held in memory until it is read; a larger one on disk
+DRIVE_AHEAD_BYTES = 1024 * 1024 * 1024   # what is downloaded and not read yet, at most (one file larger than this goes alone)
+DRIVE_SLOW_DOWNS_MAX = 30          # answers to slow down with none between them that wasn't: the queue goes back for a retry
+SOURCE_WAIT_SHOWN_SEC = 5.0        # a wait the data source asked for, longer than this, shows in the worker's health
+DRIVE_FAULTS = ("service_error", "no_reply", "no_answer", "unexpected", "refused")     # the library's codes of a fault that may pass
+DRIVE_FAULTS_MAX = 3               # a call that failed in passing is asked again this often ...
+DRIVE_FAULT_WAIT_SEC = 1.0         # ... after 1, 3 and 9 seconds
+DRIVE_AGAIN_MAX = 5                # a download that breaks off is taken up again this often
+DRIVE_UNREACHED_MAX = 10           # files running whose content can't be reached: the queue goes back for a retry
+MAIL_AT_ONCE = 4                   # questions one mailbox takes at a time from one application (Microsoft's limit)
+MAIL_BATCH = 50                    # messages asked for in one question
+MAIL_GOOD_ANSWERS = 200            # good answers after which a mailbox that asked to slow down is asked one more at once
+MAIL_BATCHES_AHEAD = 3             # batches past the one being read that a waiting thread may ask for
+MAIL_ANSWER_MAX = 256 * 1024 * 1024    # one answer's size, at most
 OBJECT_PARTS_MAX = 200000          # an object's contained objects, at every depth: the database's cap (note 2026-49-210 §3.2)
 SOURCE_BANDS_MS = (10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000)   # eleven bands: under each of these, and longer
 SOURCE_CONTRACT = (2026, 48, 60, 31)   # the edition that takes `source` in the renewal's progress (note 2026-49-210 §3.1)
+CLOUD_CONTRACT = (2026, 48, 60, 41)    # the edition with the types of Microsoft's cloud: `content_tag`, and `link_only`
 ANNOUNCE_BYTES = 64 * 1024 * 1024  # an object this large is announced before it is read (contract 2026.48.60.25)
 WORK_SPACE_RECHECK_SEC = 15.0
 STALE_RUN_FOLDER_DAYS = 7
@@ -158,6 +187,8 @@ CONTRACT = dict(CONTRACT_BASE, **CONTRACT_JOB)
 CONTRACT_OPTIONAL = {
     "sys_post_release_notes": ("v_worker_id", "v_hash", "v_notes"),
 }
+# An argument sent where the function has it (standard 2026-49-342 §1.2 and §1.3): the worker's group.
+CONTRACT_GROUP = ("sys_post_worker_checkin", "sys_post_partition_claim_next")
 
 # the SQL type of every parameter sent, so each call is unambiguous
 PARAM_TYPES = {
@@ -167,6 +198,7 @@ PARAM_TYPES = {
     "v_summary": "jsonb", "v_outcome": "text", "v_code": "text", "v_params": "jsonb", "v_text": "text", "v_after": "bigint",
     "v_limit": "integer", "v_data_source_id": "bigint", "v_objects": "jsonb", "v_sha256": "text[]", "v_report": "jsonb",
     "v_location_id": "bigint", "v_alone": "boolean", "v_kind": "text", "v_hash": "text", "v_notes": "jsonb",
+    "v_worker_group": "text",
 }
 
 
@@ -195,6 +227,15 @@ def _read_secret_file(path):
     return text.rstrip("\r\n")
 
 
+def worker_group(env):
+    """DS_WORKER_GROUP as it is sent, or None where it isn't set (standard 2026-49-342 §1.1). The first group's key is the
+    database's to give: this code never names it."""
+    key = (env.get("DS_WORKER_GROUP") or "").strip().lower()
+    if key and not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", key):
+        raise SettingsError("DS_WORKER_GROUP", "must be 1 to 40 letters, digits, hyphens or underscores, a letter first")
+    return key or None
+
+
 class Settings(object):
     """Every setting, read once at start from the environment. A value that can't be used raises
     SettingsError naming the variable."""
@@ -211,6 +252,7 @@ class Settings(object):
         # one port (standard 2026-49-105 §1): listened on inside the container and given at check-in
         self.port = self._int("DS_SERVICE_EXTERNAL_PORT", 5540, 1, 65535)
         self.external_host = (env.get("DS_SERVICE_EXTERNAL_HOST") or self.service).strip()
+        self.worker_group = worker_group(env)
 
         self.secrets_dir = (env.get("DS_SECRETS_DIR") or "/run/secrets").rstrip("/") or "/"
         self.db_host = self._db_value("DS_DB_HOST", "repository_host", None)
@@ -250,6 +292,7 @@ class Settings(object):
         self.work_dir = self._abs("DS_WORK_DIR", "/mnt/datasets")
         self.scan_tmp = self._abs("DS_SCAN_TMP", "/mnt/scan_tmp")
         self.threads = self._int("DS_SCAN_THREADS", 2, 1, 16)
+        self.downloads = self._int("DS_SCAN_DOWNLOADS", 4, 1, 16)      # files of a SharePoint or OneDrive downloaded at once
         self.memory_mb = self._int("DS_SCAN_MEMORY_MB", 8, 1, 1024)
         # the fast ways (note 2026-49-180): on unless set off; what either can't read exactly goes the present way
         self.fast_delimited = self._switch("DS_SCAN_FAST_DELIMITED", True)
@@ -403,6 +446,7 @@ SETTINGS_SPEC = (
     ("DS_SERVICE", "value", None),
     ("DS_SERVICE_EXTERNAL_HOST", "connection", "the service's name"),
     ("DS_SERVICE_EXTERNAL_PORT", "value", "5540"),
+    ("DS_WORKER_GROUP", "value", None),
     ("DS_SECRETS_DIR", "path", "/run/secrets"),
     ("DS_DB_HOST", "connection", "the secret file repository_host"),
     ("DS_DB_PORT", "connection", "the secret file repository_port, else the standard's"),
@@ -420,6 +464,7 @@ SETTINGS_SPEC = (
     ("DS_WORK_DIR", "dir_write", "/mnt/datasets"),
     ("DS_SCAN_TMP", "dir_write", "/mnt/scan_tmp"),
     ("DS_SCAN_THREADS", "value", "2"),
+    ("DS_SCAN_DOWNLOADS", "value", "4"),
     ("DS_SCAN_MEMORY_MB", "value", "8"),
     ("DS_SCAN_FAST_DELIMITED", "value", "on"),
     ("DS_SCAN_COMPILED_WALK", "value", "on"),
@@ -839,6 +884,8 @@ REASONS = collections.OrderedDict([
     ("object_too_large", ("The object is larger than the limit of {limit_mb} MB", ("limit_mb",))),
     ("path_outside_root", ("The object's path leads outside the data source's root", ())),
     ("object_encrypted", ("The object is encrypted", ())),
+    ("workbook_damaged", ("The workbook is damaged and can't be read. Open it in Excel, let Excel repair it, and save it", ())),
+    ("sheet_lost", ("The workbook is damaged and this sheet can't be found in it. Open it in Excel, let Excel repair it, and save it", ())),
     ("object_changed", ("The object changed while it was being read", ())),
     ("scan_tmp_full", ("The worker's temporary folder has no room for this object", ())),
     ("handin_refused", ("The database refused what the worker found for this object: {problem}", ("problem",))),
@@ -854,17 +901,19 @@ HEALTH = collections.OrderedDict([
     ("reconnecting", "The worker is reconnecting to the database"),
     ("stopping", "The worker is stopping"),
     ("contract_missing", "The database is missing functions this worker needs"),
+    ("worker_group_not_taken", "This database can't take a worker group yet, so the worker takes no work"),
     # a queue worker's work codes, as the standard has them (§7)
     ("working", "Working on the {stage} stage of run {run_id}"),
     ("waiting_for_work", "Waiting for objects on run {run_id}"),
     ("winding_down", "Finishing up on run {run_id}"),
     # scan's own
     ("waiting_for_space", "Waiting for free space in the working folder on run {run_id}"),
+    ("waiting_for_source", "Waiting as long as the data source asked, on run {run_id}"),
     # every worker's, with the same sentence (note 2026-49-117 §3): a folder it needs and can't use
     ("folder_unusable", "The worker can't use the folder set by {setting}: the {step} step failed"),
     ("queue_set_aside", "A queue of run {run_id} was set aside after the database refused it or didn't answer three times"),
 ])
-HEALTH_STANDARD = ("idle", "starting", "loading", "reconnecting", "stopping", "contract_missing", "working", "waiting_for_work", "winding_down",
+HEALTH_STANDARD = ("idle", "starting", "loading", "reconnecting", "stopping", "contract_missing", "worker_group_not_taken", "working", "waiting_for_work", "winding_down",
                    "folder_unusable", "queue_set_aside")
 
 
@@ -1248,13 +1297,13 @@ def looks_like_archive(head):
     return any(head.startswith(m) for m in _ARCHIVE_MAGIC) or (len(head) > 262 and head[257:262] == b"ustar")
 
 
-def spool_stream(read_chunk, name, ctx, declared=None, compressed=None, archive_entry=False):
+def spool_stream(read_chunk, name, ctx, declared=None, compressed=None, archive_entry=False, memory=None):
     """Copies a stream to memory or to disk while taking its SHA-256: the fingerprint and the spool are
     one pass. An archive goes to disk whatever its size; anything else stays in memory under
     DS_SCAN_MEMORY_MB. For an archive's entry the limits are enforced as the bytes come: the entry's
     size, its expansion ratio and the archive's expanded total."""
     s = ctx.settings
-    mem_limit = s.memory_mb * _MB
+    mem_limit = s.memory_mb * _MB if memory is None else memory
     entry_max = s.archive_entry_max_mb * _MB
     object_max = s.object_max_mb * _MB
     ratio = s.archive_max_ratio
@@ -1367,7 +1416,7 @@ TYPE_GROUPS = {
     "pptx": "pptx", "pptm": "pptx", "potx": "pptx", "potm": "pptx", "ppsx": "pptx", "ppsm": "pptx",
 }
 UNSUPPORTED_TYPES = {"doc", "ppt", "msg", "ole", "xlsb", "odt", "ods", "odp", "odg", "odf", "epub", "mobi", "fb2", "xps", "rtf",
-                     "gz", "bz2", "xz", "7z", "rar", "tar"}
+                     "gz", "bz2", "xz", "7z", "rar", "tar", "calendar", "contact"}
 IMAGE_TYPES = {"jpg", "png", "gif", "bmp", "tiff", "webp", "heic", "avif", "ico", "svg"}
 TEXT_EXT = {
     "csv": "csv", "tsv": "csv", "tab": "csv",
@@ -1375,6 +1424,8 @@ TEXT_EXT = {
     "xml": "xml", "xsd": "xml", "xsl": "xml", "xslt": "xml", "rss": "xml", "atom": "xml", "kml": "xml", "gpx": "xml",
     "htm": "html", "html": "html", "xhtml": "html", "shtml": "html",
 }
+
+MESSAGE_EXT = ("eml",)              # a message saved as a file, where its first lines are a message's headers
 
 
 class TypeInfo(object):
@@ -1466,7 +1517,10 @@ def _ole_type(src):
             mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
             mem = mm
         cd = compdoc.CompDoc(mem, logfile=io.StringIO(), ignore_workbook_corruption=True)
-        names = set(d.name for d in cd.dirlist if getattr(d, "name", None))
+        # the file's own streams: a Word document that holds an embedded workbook has a Workbook stream too, further
+        # down, and isn't a workbook (note 2026-49-390 §6). A file whose directory gives the root nothing: any name.
+        own = [cd.dirlist[i] for i in cd.dirlist[0].children] or cd.dirlist
+        names = set(d.name for d in own if getattr(d, "name", None))
     except Exception:
         return TypeInfo("ole")
     finally:
@@ -1493,6 +1547,8 @@ def _ole_type(src):
 def identify(src):
     """The type of an object from its bytes."""
     head = src.head or b""
+    if src.ext in MESSAGE_EXT and _looks_like_message(head):
+        return TypeInfo("message")
     if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
         return TypeInfo(_zip_type(src))
     if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
@@ -1567,7 +1623,7 @@ class SourceClock(object):
     """One object's first read from its source, as its reader times it (note 2026-49-210 §3.1): the open and every
     read of the fingerprint pass, or a table's statements and fetches. Seconds and counts only; one reader writes it."""
 
-    __slots__ = ("begun", "first_byte", "wait", "flow", "bytes", "busy", "rows", "first_row", "table", "counted", "taken")
+    __slots__ = ("begun", "first_byte", "wait", "flow", "bytes", "busy", "rows", "first_row", "table", "counted", "taken", "held")
 
     def __init__(self):
         self.begun = False          # a read was begun: the file opened (or its open tried), the table's query sent
@@ -1576,6 +1632,7 @@ class SourceClock(object):
         self.flow = 0.0             # seconds inside them after the first byte
         self.bytes = 0
         self.busy = 0.0             # the reader's own seconds on the object, both passes
+        self.held = 0.0             # seconds waited because the source asked to slow down, or before asking again
         self.rows = 0
         self.first_row = None
         self.table = False
@@ -1674,7 +1731,7 @@ class Scope(object):
     """What every object of one queue shares: the settings, the run, whether to write working files,
     the stop, the fingerprint lookup, the temporary-disk budget. Safe to use from the reading threads."""
 
-    def __init__(self, settings, run_id, write, full, stop_event, lookup=None, budget=None, on_bytes=None, touch=None, source=None):
+    def __init__(self, settings, run_id, write, full, stop_event, lookup=None, budget=None, on_bytes=None, touch=None, source=None, links=True):
         self.settings = settings
         self.run_id = run_id
         self.write = write                  # the run has a classify stage: working files are written
@@ -1688,6 +1745,7 @@ class Scope(object):
         self._ways = collections.Counter()  # which way each delimited file and workbook was read, and why one went back
         self._ways_lock = threading.Lock()
         self.source = source if source is not None else SourceMeter()
+        self.links = links                  # the database takes a link that came with a message, an object with no content
 
     def note(self, key):
         """A count for the queue's summary and its log line: a fixed name, never a value of the object."""
@@ -1705,9 +1763,10 @@ class Scope(object):
 class Progress(object):
     """How far a reader is inside one object in hand, for the renewal's in_hand (note 2026-49-163 §3.2, kinds of
     note 2026-49-169 §5). Written by the reading thread, read at each renewal: numbers only, never a name or a value.
-    kind is what the object is doing now: fingerprint (the first pass over its bytes), then its reader's kind."""
+    kind is what the object is doing now: fingerprint (the first pass over its bytes; download, where they come from
+    Microsoft's cloud), then its reader's kind."""
 
-    KINDS = ("fingerprint", "archive", "workbook", "document", "pdf", "file", "table")
+    KINDS = ("fingerprint", "download", "archive", "workbook", "document", "pdf", "file", "table")
 
     def __init__(self, location_id, size=None):
         self.location_id = location_id
@@ -1777,8 +1836,8 @@ class Progress(object):
         return pos * self._fh_weight
 
     def snapshot(self):
-        if self.kind == "fingerprint":
-            entry = {"location_id": self.location_id, "kind": "fingerprint", "entries_done": None, "entries_total": None,
+        if self.kind in ("fingerprint", "download"):
+            entry = {"location_id": self.location_id, "kind": self.kind, "entries_done": None, "entries_total": None,
                      "bytes_done": int(self.hashed), "bytes_total": self.size}
             return entry
         done = self.bytes_done
@@ -2411,6 +2470,7 @@ def sheet_part(ctx, name, position, prescan, emit, size=None):
     workbook's meta."""
     safe = (pg_safe_str(str(name)) or ("Sheet %d" % position))[:PART_NAME_MAX]
     entry = {"name": safe, "position": position}
+    failed = None
     try:
         data_rows, max_width = prescan()
     except SheetLimit as e:
@@ -2420,7 +2480,8 @@ def sheet_part(ctx, name, position, prescan, emit, size=None):
         raise
     except Exception as e:
         data_rows, max_width = None, 0
-        entry["error"] = type(e).__name__
+        entry["error"] = e.code if isinstance(e, ScanFail) else type(e).__name__
+        failed = e
     if data_rows == 0:
         entry.update(status="empty", rows=0)
         if ctx.progress is not None:
@@ -2434,7 +2495,7 @@ def sheet_part(ctx, name, position, prescan, emit, size=None):
     ctx.list_part(part)
     entry["ref"] = ref
     if data_rows is None:
-        part.update(outcome="failed", bytes_out=0, **_reason_fields(reason("object_unreadable", reason=entry["error"])))
+        part.update(outcome="failed", bytes_out=0, **_reason_fields(_sheet_reason(failed, entry["error"])))
         entry["status"] = "error"
         ctx.part_ready(part)
         return entry
@@ -2453,10 +2514,17 @@ def sheet_part(ctx, name, position, prescan, emit, size=None):
         part.update(outcome="failed", bytes_out=0, **_reason_fields(reason("object_unreadable", reason=str(e))))
         entry["status"] = "error"
     except Exception as e:
-        part.update(outcome="failed", bytes_out=0, **_reason_fields(reason("object_unreadable", reason=type(e).__name__)))
+        part.update(outcome="failed", bytes_out=0, **_reason_fields(_sheet_reason(e, type(e).__name__)))
         entry["status"] = "error"
     ctx.part_ready(part)
     return entry
+
+
+def _sheet_reason(e, word):
+    """A sheet's reason: scan's own where the reader gave one, else that it couldn't be read, with the class."""
+    if isinstance(e, ScanFail):
+        return reason(e.code, **e.params)
+    return reason("object_unreadable", reason=word)
 
 
 def _reason_fields(r):
@@ -2973,21 +3041,113 @@ def _xls_typed_rows(sheet, datemode):
             yield r + 1, out
 
 
-def read_xls(src, ctx, ti):
+def _xls_errors():
+    """What xlrd raises on a file that isn't as the format says: its own errors, and those of its parsing. Its compound
+    file reader checks with assert, so an AssertionError is a damaged file and not a fault of the worker's."""
+    from xlrd import biffh, compdoc
+    return (biffh.XLRDError, compdoc.CompDocError, AssertionError, struct.error, IndexError, KeyError, ValueError, TypeError,
+            AttributeError, UnicodeError, OverflowError, RecursionError)
+
+
+class XlsStream(object):
+    """The Workbook stream of a damaged .xls, as far as the file's own sector table leads (note 2026-49-390 §6):
+    data, declared (what the directory says it holds) and found (what the table leads to). Nothing is guessed: where
+    the chain breaks, the stream ends."""
+    __slots__ = ("data", "declared", "found")
+
+    def __init__(self, data, declared, found):
+        self.data, self.declared, self.found = data, declared, found
+
+    @property
+    def whole(self):
+        return self.found >= self.declared
+
+
+def _xls_streams(mem):
+    """The Workbook and Book streams of a compound file whose chain xlrd won't follow to its end, whole ones first,
+    each as far as the chain leads: until it ends, leaves the file, meets itself or has the declared size."""
+    from xlrd import compdoc
+    cd = compdoc.CompDoc(mem, logfile=io.StringIO(), ignore_workbook_corruption=True)
+    out = []
+    for want in ("workbook", "book"):
+        for d in (cd.dirlist[i] for i in cd.dirlist[0].children):
+            if (d.name or "").lower() != want or d.etype != 2 or d.tot_size <= 0:
+                continue
+            if d.tot_size >= cd.min_size_std_stream:
+                table, size, base, held, end = cd.SAT, cd.sec_size, 512, mem, cd.mem_data_secs
+            else:
+                held = cd.SSCS or b""
+                table, size, base, end = cd.SSAT, cd.short_sec_size, 0, len(held) // cd.short_sec_size
+            need = (d.tot_size + size - 1) // size
+            got, seen, sid = [], set(), d.first_SID
+            while 0 <= sid < end and sid not in seen and len(got) < need:
+                seen.add(sid)
+                got.append(bytes(held[base + sid * size:base + (sid + 1) * size]))
+                sid = table[sid] if sid < len(table) else -1
+            data = b"".join(got)[:d.tot_size]
+            out.append(XlsStream(data, d.tot_size, len(data)))
+    return sorted(out, key=lambda st: not st.whole)
+
+
+def _xls_whole_records(data):
+    """A stream cut short, up to its last whole record, with an end record after it: the sheet it was cut in is read
+    as far as it goes."""
+    pos, n = 0, len(data)
+    while pos + 4 <= n:
+        code, length = struct.unpack_from("<HH", data, pos)
+        if pos + 4 + length > n or (code == 0 and length == 0):
+            break
+        pos += 4 + length
+    return data[:pos] + b"\x0a\x00\x00\x00", pos
+
+
+def _xls_open(src, ctx):
+    """(the workbook, XlsStream or None). A workbook xlrd can't open, for its sector chain or for what it finds at the
+    chain's end, is read from the stream the file's own table leads to."""
     import xlrd
+
+    def opened(**what):
+        try:
+            return xlrd.open_workbook(on_demand=True, logfile=io.StringIO(), ignore_workbook_corruption=True, **what)
+        except _xls_errors() as e:
+            if isinstance(e, xlrd.biffh.XLRDError) and "encrypt" in str(e).lower():
+                raise ScanFail("object_encrypted")
+            return None
+
+    path, data = src.for_library(ctx)
+    book = opened(filename=path) if path is not None else opened(file_contents=data)
+    if book is not None:
+        return book, None
     try:
-        path, data = src.for_library(ctx)
-        if path is not None:
-            book = xlrd.open_workbook(path, on_demand=True, logfile=io.StringIO(), ignore_workbook_corruption=True)
-        else:
-            book = xlrd.open_workbook(file_contents=data, on_demand=True, logfile=io.StringIO(), ignore_workbook_corruption=True)
-    except xlrd.biffh.XLRDError as e:
-        if "encrypt" in str(e).lower():
-            raise ScanFail("object_encrypted")
+        if data is None:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        streams = _xls_streams(data)
+    except _xls_errors():
+        raise ScanFail("workbook_damaged")
+    if not streams:
         raise ScanFail("object_unreadable", reason="not a readable Excel 97-2003 workbook")
+    for st in streams:
+        stream = st.data
+        if not st.whole:
+            stream, st.found = _xls_whole_records(st.data)
+        book = opened(file_contents=stream)
+        if book is not None:
+            return book, st
+    raise ScanFail("workbook_damaged")
+
+
+def read_xls(src, ctx, ti):
+    book, damaged = _xls_open(src, ctx)
     try:
         names = book.sheet_names()
         sheet_list = []
+        starts, cut = [], None              # of a workbook cut short: where its sheets begin, and the one it is cut in
+        if damaged is not None:
+            ctx.scope.note("workbooks_damaged_whole" if damaged.whole else "workbooks_damaged_part")
+            if not damaged.whole:
+                starts = [x if isinstance(x, int) else 0 for x in (getattr(book, "_sh_abs_posn", None) or ())]
+                cut = max((x, i) for i, x in enumerate(starts) if x < damaged.found)[1] if any(x < damaged.found for x in starts) else None
         prog = ctx.progress
         if prog is not None and ctx.depth == 1:
             prog.begin("workbook", entries_total=len(names), count_bytes=False)   # the sheets share one stream
@@ -2997,7 +3157,15 @@ def read_xls(src, ctx, ti):
             ctx.check()
 
             def make_rows(i=i):
-                return _xls_typed_rows(book.sheet_by_index(i), book.datemode)
+                if i < len(starts) and starts[i] >= damaged.found:
+                    raise ScanFail("sheet_lost")
+                try:
+                    sheet = book.sheet_by_index(i)
+                except MemoryError:
+                    raise
+                except _xls_errors():
+                    raise ScanFail("workbook_damaged")
+                return _xls_typed_rows(sheet, book.datemode)
 
             entry = sheet_part(ctx, nm, i + 1, lambda mk=make_rows: _prescan(mk, ctx),
                                lambda ref, w, mk=make_rows, n=nm: emit_rowshape(mk, n, ctx, ref, w))
@@ -3005,8 +3173,14 @@ def read_xls(src, ctx, ti):
                 book.unload_sheet(i)
             except Exception:
                 pass
+            if i == cut and entry.get("status") == "scanned":
+                entry["cut"] = True         # read to where the workbook is cut
             sheet_list.append(entry)
-        return _workbook_result(ctx, sheet_list)
+        if damaged is None:
+            return _workbook_result(ctx, sheet_list)
+        if not any(e.get("status") in ("scanned", "empty") for e in sheet_list):
+            raise ScanFail("workbook_damaged")
+        return _workbook_result(ctx, sheet_list, {"damaged": {"bytes": damaged.declared, "bytes_found": damaged.found}})
     finally:
         try:
             book.release_resources()
@@ -4581,6 +4755,825 @@ def read_zip(src, ctx, ti):
         return read_result(False, "container", meta={"is_container": True, "entries": len(infos)})
 
 
+# ---------------------------------------------------------------------------
+# 6.11 a message: an .eml file, a message attached to another, and a mailbox's (notes 2026-49-390 §2, 2026-49-400 §3)
+#   Its text is the object's own: the subject, the sender, those it is to, the date, then the body. Each attachment is a
+#   contained object, a message attached to it too. A file of messages is never held whole: it is gone through once for
+#   where each of its parts begins and ends, and each part is decoded as it is read.
+#   Nothing is guessed: a file that ends too soon is read as far as it goes, and says so (meta.message.cut).
+# ---------------------------------------------------------------------------
+MIME_HEADER_MAX = 1024 * 1024      # a part's headers, bytes; what is past it is left out
+MIME_DEPTH_MAX = 50                # parts within parts; past it a part is taken as it stands
+MIME_NAMES = frozenset(("from", "to", "cc", "bcc", "subject", "date", "message-id", "received", "mime-version", "return-path",
+                        "delivered-to", "reply-to", "sender", "x-sender", "content-type", "in-reply-to", "references"))
+_MIME_FIELD_RE = re.compile(rb"^([!-9;-~]+)[ \t]*:")
+_MIME_WORD_RE = re.compile(r"=\?([A-Za-z0-9_.:*+-]+)\?([bBqQ])\?([^?]*)\?=")
+_NOT_BASE64 = bytes(sorted(set(range(256)) - set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")))
+_MIME_CHARSETS = {"us-ascii": "utf-8", "ascii": "utf-8", "iso-8859-1": "cp1252", "latin1": "cp1252", "latin-1": "cp1252", "gb2312": "gb18030",
+                  "gbk": "gb18030", "ks_c_5601-1987": "cp949", "euc-kr": "cp949", "iso-8859-8-i": "iso-8859-8", "unicode-1-1-utf-7": "utf-7"}
+_MESSAGE_FIELDS = (("subject", "Subject"), ("from", "From"), ("to", "To"), ("cc", "Cc"), ("bcc", "Bcc"), ("date", "Date"))
+_SIGNATURE_TYPES = ("application/pkcs7-signature", "application/x-pkcs7-signature", "application/pgp-signature")
+_ENVELOPE_TYPES = ("application/pkcs7-mime", "application/x-pkcs7-mime")
+
+
+def _looks_like_message(head):
+    """An .eml file's first lines are a message's headers: one of them at least a name every mail program writes."""
+    head = head or b""
+    lines = head[3 if head.startswith(codecs.BOM_UTF8) else 0:].splitlines()
+    if lines and lines[0].startswith((b"From ", b">From ")):
+        lines = lines[1:]
+    names = set()
+    for i, line in enumerate(lines[:200]):
+        if not line.strip():
+            break
+        m = _MIME_FIELD_RE.match(line)
+        if m:
+            names.add(m.group(1).decode("ascii").lower())
+        elif i == 0 or (line[:1] not in (b" ", b"\t") and i < len(lines) - 1):
+            return False                    # the last line may be cut by the head's end
+    return bool(names & MIME_NAMES)
+
+
+def _mime_codec(charset):
+    """The codec for a charset a message names, or None where Python has none for it."""
+    name = (charset or "").split("*", 1)[0].strip().strip("'\"").lower()
+    try:
+        info = codecs.lookup(_MIME_CHARSETS.get(name, name))
+        return info.name if name and getattr(info, "_is_text_encoding", True) else None
+    except (LookupError, ValueError):
+        return None
+
+
+def _mime_text(raw, codec=None):
+    """Bytes as text: by the codec named, else UTF-8, else cp1252. What UTF-8 is said of and isn't is cp1252 too."""
+    for enc in ((codec,) if codec and codec != "utf-8" else ("utf-8",)):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, ValueError):
+            pass
+    return raw.decode(codec if codec and codec != "utf-8" else "cp1252", errors="replace")
+
+
+def _mime_words(value):
+    """A header's text with its encoded words decoded. Two beside each other in one charset are joined as bytes first, for a
+    character cut between them."""
+    if "=?" not in value:
+        return value
+    out, held, codec, pos = [], b"", None, 0
+
+    def give():
+        if held:
+            out.append(_mime_text(held, codec))
+    for m in _MIME_WORD_RE.finditer(value):
+        between = value[pos:m.start()]
+        text = m.group(3)
+        try:
+            if m.group(2) in "bB":
+                raw = binascii.a2b_base64(text + "=" * (-len(text) % 4))
+            else:
+                raw = binascii.a2b_qp(text.encode("ascii", "replace"), header=True)
+        except (binascii.Error, ValueError):
+            raw = text.encode("utf-8", "replace")
+        c = _mime_codec(m.group(1))
+        if between.strip() or c != codec:
+            give()
+            held = b""
+            out.append(between if between.strip() or not pos else "")
+        held, codec, pos = held + raw, c, m.end()
+    give()
+    out.append(value[pos:])
+    return "".join(out)
+
+
+class _MimeLines(object):
+    """The lines of a message's file, with where each begins; one can be given back."""
+
+    def __init__(self, fh, ctx):
+        self.fh, self.ctx = fh, ctx
+        self.pos = 0
+        self.back = None
+        self.n = 0
+        self.fresh = True           # the next piece begins a line
+        self.parts = 0
+
+    def next(self):
+        """(where it begins, the line or a piece of a very long one, whether it begins a line); b'' at the end."""
+        if self.back is not None:
+            got, self.back = self.back, None
+            self.pos = got[0] + len(got[1])
+            return got
+        self.n += 1
+        if self.n % 4096 == 0:
+            self.ctx.check()
+        line = self.fh.readline(65536)
+        got = (self.pos, line, self.fresh)
+        self.pos += len(line)
+        self.fresh = line.endswith(b"\n")
+        return got
+
+    def give_back(self, got):
+        self.back = got
+        self.pos = got[0]
+
+
+class MimePart(object):
+    """One part of a message as the file has it: its headers, and where its body begins and ends."""
+    __slots__ = ("fields", "ctype", "head", "start", "end", "children", "message", "closed")
+
+    def __init__(self, fields, default):
+        import email.message
+        self.fields = fields                # [(name, text as the file has it)], in order
+        self.head = email.message.Message()
+        for name in ("content-type", "content-disposition", "content-transfer-encoding"):
+            v = self.field(name)
+            if v is not None:
+                self.head[name] = _mime_text(v.encode("ascii", "surrogateescape"))
+        self.ctype = default
+        if self.field("content-type") is not None:
+            try:
+                self.ctype = self.head.get_content_type().lower()
+            except Exception:
+                pass
+        self.start = self.end = 0
+        self.children = []
+        self.message = None                 # the message a message/rfc822 part holds
+        self.closed = True
+
+    def field(self, name):
+        return next((v for n, v in self.fields if n == name), None)
+
+    def text(self, name):
+        """A header's text, decoded: what the file wrote unencoded is read as UTF-8, else cp1252."""
+        v = self.field(name)
+        if v is None:
+            return ""
+        return _mime_words(_mime_text(v.encode("ascii", "surrogateescape"))).strip()
+
+    def param(self, name, header="content-type"):
+        import email.utils
+        try:
+            v = self.head.get_param(name, header=header)
+            return None if v is None else email.utils.collapse_rfc2231_value(v).strip()
+        except Exception:
+            return None
+
+    @property
+    def filename(self):
+        name = self.param("filename", "content-disposition") or self.param("name")
+        if not name:
+            return ""
+        return _mime_words(name).strip()
+
+    @property
+    def disposition(self):
+        return (self.field("content-disposition") or "").split(";", 1)[0].strip().lower()
+
+    @property
+    def encoding(self):
+        return (self.field("content-transfer-encoding") or "").split(";", 1)[0].strip().lower()
+
+    @property
+    def estimate(self):
+        """About what its body is once decoded."""
+        n = max(0, self.end - self.start)
+        return n * 73 // 100 if self.encoding == "base64" else n
+
+
+def _mime_hit(line, bounds):
+    """Which open boundary a line is, the innermost first: (its place, whether it closes), or None."""
+    if not line.startswith(b"--"):
+        return None
+    s = line.rstrip(b"\r\n\t ")
+    for i in range(len(bounds) - 1, -1, -1):
+        b = bounds[i]
+        if s == b"--" + b:
+            return i, False
+        if s == b"--" + b + b"--":
+            return i, True
+    return None
+
+
+def _mime_until(lines, bounds):
+    """On to the next boundary or the file's end: (what was hit, where the body before it ends)."""
+    last = b""
+    while True:
+        at, line, fresh = lines.next()
+        if not line:
+            return None, at
+        if fresh:
+            hit = _mime_hit(line, bounds)
+            if hit is not None:
+                return hit, at - (2 if last.endswith(b"\r\n") else 1 if last.endswith(b"\n") else 0)
+        last = line
+
+
+def _mime_headers(lines, bounds):
+    """A part's headers: [(name in lower case, the text unfolded, its bytes kept as surrogates)], and a boundary met in them."""
+    fields, size, hit = [], 0, None
+    first = True
+    while True:
+        got = lines.next()
+        _at, line, fresh = got
+        if not line:
+            break
+        if fresh and bounds:
+            hit = _mime_hit(line, bounds)
+            if hit is not None:
+                break
+        if first:
+            if line.startswith((b"From ", b">From ")):
+                continue
+            line = line[3:] if line.startswith(codecs.BOM_UTF8) else line
+            first = False
+        if not line.strip(b"\r\n"):
+            break
+        size += len(line)
+        m = _MIME_FIELD_RE.match(line) if fresh else None
+        text = line.rstrip(b"\r\n").decode("ascii", "surrogateescape")
+        if m:
+            if size <= MIME_HEADER_MAX:
+                fields.append((m.group(1).decode("ascii").lower(), [text[m.end():].strip()]))
+        elif not fresh or line[:1] in (b" ", b"\t"):
+            if fields and size <= MIME_HEADER_MAX:
+                fields[-1][1].append(" " + text.strip() if fresh else text)
+        else:
+            lines.give_back(got)            # no header and no blank line before it: the body begins here
+            break
+    return [(name, "".join(pieces)) for name, pieces in fields], hit
+
+
+def _mime_entity(lines, bounds, depth, default="text/plain"):
+    """One part, with what it holds, from its headers on. Returns (MimePart, the boundary that ended it)."""
+    lines.parts += 1
+    limit = lines.ctx.settings.archive_max_entries
+    if lines.parts > limit:
+        raise ScanFail("archive_too_many_entries", limit=limit)
+    fields, hit = _mime_headers(lines, bounds)
+    part = MimePart(fields, default)
+    part.start = part.end = lines.pos
+    if hit is not None:
+        return part, hit
+    boundary = part.param("boundary") if part.ctype.startswith("multipart/") else None
+    if boundary and depth < MIME_DEPTH_MAX:
+        own = bounds + [boundary.encode("utf-8", "surrogateescape")]
+        level = len(bounds)
+        begun = lines.pos
+        hit, part.end = _mime_until(lines, own)
+        while hit == (level, False):
+            child, hit = _mime_entity(lines, own, depth + 1, "message/rfc822" if part.ctype == "multipart/digest" else "text/plain")
+            part.children.append(child)
+            part.end = lines.pos
+        part.closed = hit == (level, True)
+        if part.closed:
+            hit, _end = _mime_until(lines, bounds)
+        part.start = begun
+        return part, hit
+    if part.ctype in ("message/rfc822", "message/global") and depth < MIME_DEPTH_MAX and part.encoding in ("", "7bit", "8bit", "binary"):
+        part.message, hit = _mime_entity(lines, bounds, depth + 1)
+        part.end = part.message.end
+        return part, hit
+    hit, part.end = _mime_until(lines, bounds)
+    return part, hit
+
+
+class MimeBody(object):
+    """A part's body, decoded as it is read. A context manager with read(n), as an archive's entry is."""
+
+    def __init__(self, src, part):
+        self.fh = src.open()
+        self.fh.seek(part.start)
+        self.left = max(0, part.end - part.start)
+        self.how = part.encoding
+        self.carry = b""
+        self.done = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def close(self):
+        self.fh.close()
+
+    def read(self, _n=-1):
+        while not self.done:
+            raw = self.fh.read(min(_MB, self.left)) if self.left else b""
+            self.left -= len(raw)
+            if not raw:
+                self.done = True
+            if self.how == "base64":
+                out = self._base64(raw)
+            elif self.how == "quoted-printable":
+                out = self._quoted(raw)
+            else:
+                out = raw
+            if out:
+                return out
+        return b""
+
+    def _base64(self, raw):
+        data = self.carry + raw.translate(None, _NOT_BASE64)
+        *ended, data = data.split(b"=")     # an end inside: what follows it begins anew
+        out = [self._quads(seg, True) for seg in ended if seg]
+        cut = len(data) if self.done else len(data) // 4 * 4
+        out.append(self._quads(data[:cut], self.done))
+        self.carry = data[cut:]
+        return b"".join(out)
+
+    @staticmethod
+    def _quads(data, last):
+        if last and len(data) % 4 == 1:
+            data = data[:-1]                # one character alone holds no byte
+        return binascii.a2b_base64(data + b"=" * (-len(data) % 4)) if data else b""
+
+    def _quoted(self, raw):
+        data = self.carry + raw
+        if self.done:
+            self.carry = b""
+            return binascii.a2b_qp(data)
+        cut = data.rfind(b"\n") + 1
+        if not cut and len(data) > _MB:
+            cut = len(data) - 3 if b"=" in data[-3:] else len(data)
+        self.carry = data[cut:]
+        return binascii.a2b_qp(data[:cut])
+
+
+class Attachment(object):
+    """What a message carries. kind: file, message, link (no content of its own), item (a calendar entry or a contact), or
+    failed (it couldn't be had, with why)."""
+    __slots__ = ("kind", "name", "inner", "opener", "src", "mail", "encrypted", "fields", "sha", "size", "type")
+
+    def __init__(self, kind, name, opener=None, src=None, mail=None, size=0, encrypted=False, fields=None, type_=None):
+        self.kind, self.name, self.opener, self.src, self.mail = kind, name, opener, src, mail
+        self.encrypted, self.fields, self.type = encrypted, fields, type_
+        self.inner = None
+        self.sha = src.sha256 if src is not None else None
+        self.size = src.size if src is not None else size
+
+
+class Mail(object):
+    """What scan reads of a message, whatever it came in: the fields, the body, the attachments."""
+
+    def __init__(self):
+        self.fields = {}                    # subject, from, to, cc, bcc, date: text
+        self.attachments = []
+        self.about = {}                     # counts for meta.message
+        self.sha = None
+        self.size = 0
+
+    def body(self, ctx, emit):
+        raise NotImplementedError
+
+    def close(self):
+        for a in self.attachments:
+            if a.src is not None:
+                a.src.cleanup()
+            if a.mail is not None:
+                a.mail.close()
+
+    def carried(self):
+        """About what its files hold that aren't decoded yet, bytes: what the progress of its reading counts to."""
+        return sum(a.size for a in self.attachments if a.kind == "file" and a.src is None)
+
+    def each_text(self, ctx, emit):
+        """Every row of its text, in order: emit(row, region)."""
+        for key, label in _MESSAGE_FIELDS:
+            if self.fields.get(key):
+                for row in split_unit("%s: %s" % (label, self.fields[key])):
+                    emit(row, "header")
+
+        def body(text):
+            for row in split_unit(text):
+                emit(row, "body")
+        self.body(ctx, body)
+
+    def name_attachments(self):
+        """Each attachment's name, and its place in the message: the same name twice is told apart by a number, in order."""
+        seen = set()
+        for i, a in enumerate(self.attachments, 1):
+            a.name = pg_safe_str(a.name or "").strip() or "attachment %d" % i
+            base = inner = re.sub(r"[/\\]", "_", a.name)[:INNER_PATH_MAX - 12]
+            n = 1
+            while inner in seen:
+                n += 1
+                inner = "%s (%d)" % (base, n)
+            seen.add(inner)
+            a.inner = inner
+
+    def fingerprint(self, ctx):
+        """SHA-256 of what scan reads of it, attachments included, written one fixed way (contract 2026.48.60.41): one message in
+        fifty mailboxes is one content. Its size is that text's with the attachments'."""
+        if self.sha is None:
+            h = hashlib.sha256()
+            n = [0]
+            region = [None]
+
+            def emit(row, where_):
+                if where_ != region[0]:
+                    h.update(b"\x1d" + where_.encode("ascii"))
+                    region[0] = where_
+                b = row.encode("utf-8", "replace") + b"\n"
+                h.update(b)
+                n[0] += len(b)
+            self.each_text(ctx, emit)
+            for a in self.attachments:
+                if a.sha is None and a.kind == "message":
+                    a.sha, a.size = a.mail.fingerprint(ctx)
+                elif a.sha is None and a.kind == "file":
+                    a.sha, a.size = self._hash(a, ctx)
+                how = a.fields["code"] if a.kind == "failed" else a.sha or ""
+                h.update(b"\x1e" + ("%s\x1f%s\x1f%s" % (a.kind, a.name, how)).encode("utf-8", "replace"))
+                n[0] += a.size
+            self.sha, self.size = h.hexdigest(), n[0]
+        return self.sha, self.size
+
+    @staticmethod
+    def _hash(a, ctx):
+        h, n = hashlib.sha256(), 0
+        with a.opener() as fh:
+            while True:
+                ctx.check()
+                chunk = fh.read(CHUNK)
+                if not chunk:
+                    return h.hexdigest(), n
+                h.update(chunk)
+                n += len(chunk)
+
+    def meta(self):
+        doc = {k: _prop_text(v) for k, v in (("title", self.fields.get("subject")), ("author", self.fields.get("from")),
+                                            ("created", self.fields.get("date"))) if v}
+        about = dict(self.about)
+        for key, kind in (("attachments", ("file", "message", "item", "failed")), ("links", ("link",))):
+            n = sum(1 for a in self.attachments if a.kind in kind)
+            if n:
+                about[key] = n
+        out = {}
+        if doc:
+            out["doc"] = doc
+        if about:
+            out["message"] = about
+        return out
+
+
+def _mail_date(text):
+    """A message's date in UTC, 2026-01-31T09:30:00Z; text that isn't one stays as it is."""
+    from email.utils import parsedate_to_datetime
+    t = (text or "").strip()
+    try:
+        d = dt.datetime.fromisoformat(t.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            d = parsedate_to_datetime(t)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return t
+    try:
+        if d.tzinfo is not None:
+            d = d.astimezone(dt.timezone.utc)
+        return d.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError):
+        return t
+
+
+def _mail_people(pairs):
+    """[(name, address)] as text: Name <address>; the next one."""
+    out = []
+    for name, address in pairs:
+        name, address = (name or "").strip(), (address or "").strip()
+        if name and address and name.lower() != address.lower():
+            out.append("%s <%s>" % (name, address))
+        elif name or address:
+            out.append(address or name)
+    return "; ".join(out)
+
+
+def _html_rows(pieces, emit, ctx):
+    """A body's HTML as rows, by the rules of an HTML page. pieces: its text."""
+    from lxml import etree
+    target = _HtmlTarget(emit)
+    parser = etree.HTMLParser(target=target, recover=True, no_network=True, remove_comments=True, remove_pis=True)
+    try:
+        for piece in pieces:
+            ctx.check()
+            if piece:
+                parser.feed(piece)
+        parser.close()
+    except etree.XMLSyntaxError:
+        target.close()
+
+
+class _Flowed(object):
+    """Lines of a flowed body (RFC 3676) put together again: one that ends with a space goes on in the next of its quote."""
+
+    def __init__(self, emit, drop_space):
+        self.emit, self.drop_space = emit, drop_space
+        self.para, self.size, self.depth = [], 0, 0
+
+    def __call__(self, text):
+        rest = text.lstrip(">")
+        depth = len(text) - len(rest)
+        rest = rest[1:] if rest.startswith(" ") else rest
+        if self.para and depth != self.depth:
+            self.end()
+        self.depth = depth
+        soft = rest.endswith(" ") and rest != "-- "
+        self.para.append(rest[:-1] if soft and self.drop_space else rest)
+        self.size += len(rest)
+        if not soft or self.size > LINE_PIECE:
+            self.end()
+
+    def end(self):
+        if self.para:
+            self.emit((">" * self.depth + " " if self.depth else "") + "".join(self.para))
+        self.para, self.size = [], 0
+
+
+def _plain_rows(pieces, emit, ctx, flowed=False, drop_space=False):
+    """A body's plain text as rows, a line each."""
+    held = ""
+    joined = _Flowed(emit, drop_space) if flowed else None
+
+    def line(text):
+        (joined or emit)(text.rstrip("\r"))
+    for piece in pieces:
+        ctx.check()
+        lines = (held + piece).split("\n")
+        held = lines.pop()
+        for text in lines:
+            line(text)
+        if len(held) > LINE_PIECE:
+            line(held)
+            held = ""
+    if held:
+        line(held)
+    if joined is not None:
+        joined.end()
+
+
+class MimeMail(Mail):
+    """A message as a file holds it: an .eml file, or a message attached to a message."""
+
+    def __init__(self, src, part):
+        super().__init__()
+        self.src = src
+        self.own = False
+        self.part = part
+        self.texts = []                     # the body's parts in order; a list holds the same text in several forms, the best first
+        self._layout(part)
+        self._fields()
+        self.name_attachments()
+
+    @classmethod
+    def of(cls, src, ctx, own=False):
+        """own: the source is this message's, and goes when it is closed."""
+        with src.open() as fh:
+            part, _hit = _mime_entity(_MimeLines(fh, ctx), [], 0)
+        mail = cls(src, part)
+        mail.own = own
+        return mail
+
+    def close(self):
+        super().close()
+        if self.own:
+            self.src.cleanup()
+
+    # ---------------------------------------------------------------- the fields
+    def _fields(self):
+        import email.utils
+        p = self.part
+        self.fields = {"subject": p.text("subject"), "date": _mail_date(p.text("date"))}
+        for key in ("from", "to", "cc", "bcc"):
+            raw = [v for n, v in p.fields if n == key]
+            if not raw:
+                continue
+            raw = [_mime_text(v.encode("ascii", "surrogateescape")) for v in raw]
+            try:
+                pairs = [(_mime_words(n), a) for n, a in email.utils.getaddresses(raw)]
+            except Exception:
+                pairs = []
+            self.fields[key] = _mail_people(pairs) or "; ".join(_mime_words(v).strip() for v in raw)
+
+    # ---------------------------------------------------------------- what is body and what is attached
+    def _count(self, key):
+        self.about[key] = self.about.get(key, 0) + 1
+
+    def _layout(self, p):
+        kind = p.ctype
+        if kind.startswith("multipart/"):
+            if not p.closed:
+                self.about["cut"] = True
+            if not p.children:                  # no boundary, or none that is there: what it holds, as text
+                self.about["cut"] = True
+                self.texts.append([(p, "plain")])
+            elif kind == "multipart/alternative":
+                self._alternative(p)
+            elif kind == "multipart/related":
+                self._related(p)
+            elif kind == "multipart/signed":
+                self.about["signed"] = True
+                for c in p.children[:-1] or p.children:
+                    self._layout(c)
+            elif kind == "multipart/encrypted":
+                self.attachments.append(Attachment("file", p.children[-1].filename or "encrypted message",
+                                                   opener=self._opener(p.children[-1]), encrypted=True))
+            else:
+                for c in p.children:
+                    self._layout(c)
+            return
+        if kind == "application/applefile" or kind in _SIGNATURE_TYPES:
+            if kind in _SIGNATURE_TYPES:
+                self.about["signed"] = True
+            return
+        if kind in ("text/plain", "text/html") and p.disposition != "attachment" and not p.filename:
+            if p.end > p.start:
+                self.texts.append([(p, "html" if kind == "text/html" else "plain")])
+            return
+        if kind.startswith("image/") and p.disposition != "attachment" and (p.field("content-id") or p.disposition == "inline"):
+            self._count("pictures")             # a picture inside the text: scan reads no pictures
+            return
+        self._attach(p)
+
+    def _alternative(self, p):
+        """One text in several forms: the HTML one, or the plain one where that gives nothing. Anything else among them (an
+        invitation's calendar) is attached."""
+        forms, kept = [], None
+        for c in p.children:
+            holds = self._holds_html(c)
+            if holds:
+                forms.insert(0, (holds, "html"))
+                kept = c
+            elif c.ctype == "text/plain" and c.disposition != "attachment":
+                forms.append((c, "plain"))
+            elif c.ctype in ("text/x-amp-html", "text/watch-html", "text/enriched", "text/richtext"):
+                continue
+            elif c.ctype.startswith("multipart/"):
+                self._layout(c)
+            else:
+                self._attach(c)
+        if forms:
+            self.texts.append(forms)
+        if kept is not None and kept.children:
+            self._beside(kept, forms[0][0])
+
+    @staticmethod
+    def _holds_html(p):
+        """The HTML of an alternative: the part itself, or the first one in what comes with its pictures."""
+        if p.ctype == "text/html" and p.disposition != "attachment":
+            return p
+        if p.ctype in ("multipart/related", "multipart/mixed") and p.children:
+            return MimeMail._holds_html(p.children[0])
+        return None
+
+    def _beside(self, p, body):
+        for c in p.children:
+            if c is not body:
+                if c.children and self._holds_html(c) is body:
+                    self._beside(c, body)
+                else:
+                    self._layout(c)
+
+    def _related(self, p):
+        for c in p.children:
+            self._layout(c)
+
+    def _attach(self, p):
+        name = p.filename
+        if p.message is not None:
+            mail = MimeMail(self.src, p.message)
+            self.attachments.append(Attachment("message", name or mail.fields.get("subject"), mail=mail))
+            return
+        link = p.ctype == "message/external-body" or p.field("x-mozilla-cloud-part") or p.field("x-mozilla-external-attachment-url")
+        if link:
+            self.attachments.append(Attachment("link", name or p.param("name")))
+            return
+        if not name:
+            import mimetypes
+            if p.end <= p.start:
+                return
+            ext = {"text/calendar": ".ics", "message/delivery-status": ".txt", "text/rfc822-headers": ".txt", "message/rfc822": ".eml",
+                   "message/global": ".eml"}.get(p.ctype) or mimetypes.guess_extension(p.ctype) or ""
+            name = "attachment %d%s" % (len(self.attachments) + 1, ext)
+        sealed = p.ctype in _ENVELOPE_TYPES and (p.param("smime-type") or "enveloped-data").lower() == "enveloped-data"
+        self.attachments.append(Attachment("file", name, opener=self._opener(p), size=p.estimate, encrypted=sealed))
+
+    def _opener(self, p):
+        return lambda: MimeBody(self.src, p)
+
+    # ---------------------------------------------------------------- the body
+    def _pieces(self, p, html):
+        """A part's text, by the charset it names, else a page's own, else UTF-8 or cp1252 line by line."""
+        codec = _mime_codec(p.param("charset"))
+        with MimeBody(self.src, p) as fh:
+            first = fh.read()
+            if codec is None or codec == "utf-8":
+                bom = _bom_encoding(first[:4])
+                if bom:
+                    codec = bom
+                elif html:
+                    codec = _html_encoding(first[:HEAD]) if codec is None else codec
+            if codec in (None, "utf-8"):
+                carry = b""
+                raw = first
+                while raw:                      # whole lines, so one that isn't UTF-8 doesn't spoil the others
+                    raw = carry + raw
+                    cut = raw.rfind(b"\n") + 1 or (len(raw) if len(raw) > LINE_PIECE else 0)
+                    carry = raw[cut:]
+                    yield _mime_lines_text(raw[:cut])
+                    raw = fh.read()
+                if carry:
+                    yield _mime_lines_text(carry)
+                return
+            decoder = codecs.getincrementaldecoder(codec)(errors="replace")
+            raw = first
+            while raw:
+                yield decoder.decode(raw)
+                raw = fh.read()
+            yield decoder.decode(b"", final=True)
+
+    def body(self, ctx, emit):
+        for forms in self.texts:
+            given = [0]
+
+            def counted(text):
+                if text.strip():
+                    given[0] += 1
+                emit(text)
+            for p, how in forms:
+                if how == "html":
+                    _html_rows(self._pieces(p, True), counted, ctx)
+                else:
+                    _plain_rows(self._pieces(p, False), counted, ctx, flowed=(p.param("format") or "").lower() == "flowed",
+                                drop_space=(p.param("delsp") or "").lower() == "yes")
+                if given[0]:
+                    break
+
+
+def _mime_lines_text(raw):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "".join(_mime_text(x) for x in raw.splitlines(keepends=True))
+
+
+def read_mail(mail, ctx):
+    """A message's text to its working files, and its attachments as contained objects."""
+    meta = mail.meta()
+    opened = mail.attachments if ctx.depth < ctx.settings.archive_max_depth else []     # as a document's embedded files
+    if len(opened) < len(mail.attachments):
+        meta["message"]["not_opened"] = len(mail.attachments)
+    prog = ctx.progress
+    if prog is not None and ctx.depth == 1:
+        prog.begin("document", entries_total=len(opened), bytes_total=mail.carried(), count_bytes=mail.carried() > 0)
+    elif prog is not None:
+        prog.add_entries(len(opened))
+        prog.add_bytes_total(mail.carried())
+    sink = ctx.sink(_sink_ref(ctx), "text", "text") if ctx.scope.write else None
+    try:
+        if sink is not None:
+            n = [0]
+
+            def emit(row, region):
+                n[0] += 1
+                sink.add_text(row, n[0], {"data_region": region})
+            mail.each_text(ctx, emit)
+        for a in opened:
+            ctx.check()
+            scan_attachment(ctx, a)
+        if sink is None:
+            return no_classify_result(meta=meta)
+        return read_result(True, meta=meta, sink=sink)
+    except BaseException:
+        if sink is not None:
+            sink.abort()
+        raise
+
+
+def read_message(src, ctx, ti):
+    """A message as a file: its fingerprint is the file's, as any file's."""
+    return read_mail(MimeMail.of(src, ctx), ctx)
+
+
+def _unread(content, why):
+    return {"outcome": "done", "content": content, "bytes_out": 0, "read": {"extracted": False, "why": why, "scan_version": VERSION},
+            "meta": {}, "rows": None, "chars": None, "columns": None, "extract": None}
+
+
+def scan_attachment(ctx, a):
+    """One attachment, a contained object of its message."""
+    if a.kind == "file":
+        scan_part(ctx, a.opener, a.name, a.inner, encrypted=a.encrypted, part_type="attachment", src=a.src)
+        a.src = None                        # scan_part cleans up what it is given
+    elif a.kind == "message":
+        scan_part(ctx, None, a.name, a.inner, part_type="message", reader=lambda child: read_mail_object(a.mail, child))
+    elif a.kind == "item":
+        content = {"sha256": a.sha, "bytes": a.size, "type": a.type}
+        scan_part(ctx, None, a.name, a.inner, part_type="attachment", reader=lambda child: _unread(content, "unsupported_type"))
+    elif a.kind == "failed":
+        scan_part(ctx, None, a.name, a.inner, part_type="attachment", reader=lambda child: a.fields)
+    elif ctx.scope.links:
+        scan_part(ctx, None, a.name, a.inner, part_type="attachment", reader=lambda child: _unread(None, "link_only"))
+
+
 def read_txt(src, ctx, ti):
     """Text: a .jsonl or .ndjson file tries its records first (note 2026-49-289 §2.4)."""
     if src.ext in JSON_LINES_EXT:
@@ -4600,6 +5593,7 @@ READERS = {
     "xlsx": read_xlsx,
     "xls": read_xls,
     "zip": read_zip,
+    "message": read_message,
 }
 CONTAINER_TYPES = {"zip"}
 
@@ -4711,10 +5705,27 @@ def read_source(src, ctx, known=_ASK):
     return out
 
 
-def scan_part(ctx, open_fn, name, inner_path, declared=None, compressed=None, encrypted=False, part_type=None):
-    """One entry of an archive or one embedded file: a part of the object, at the next depth. It is listed
-    before it is read, so its own parts follow it; when it fails, they and their working files go, and it
-    fails alone. An archive-wide limit fails the archive instead."""
+def read_mail_object(mail, ctx, known=_ASK):
+    """A message that isn't a file of its own (a mailbox's, or one attached to a message): its fingerprint is of what is read
+    of it. As read_source otherwise."""
+    sha, size = mail.fingerprint(ctx)
+    content = {"sha256": sha, "bytes": size, "type": "message"}
+    if known is _ASK:
+        known = _lookup(ctx, sha)
+    if skip_known(known, TypeInfo("message"), ctx.scope.write):
+        if known.get("no_extract") is True and not (known.get("read_again") is True and ctx.scope.write):
+            ctx.scope.note("skipped_no_extract")
+        return {"outcome": "skipped", "content": content}
+    if ctx.depth == 1:
+        ctx.shared["content"] = content
+    return dict({"outcome": "done", "content": content}, **_done_fields(read_mail(mail, ctx)))
+
+
+def scan_part(ctx, open_fn, name, inner_path, declared=None, compressed=None, encrypted=False, part_type=None, src=None, reader=None):
+    """One entry of an archive, one embedded file or one attachment: a part of the object, at the next depth. It is
+    listed before it is read, so its own parts follow it; when it fails, they and their working files go, and it
+    fails alone. An archive-wide limit fails the archive instead. src: its bytes, where they are here already.
+    reader: what reads it where it is no file (a message attached to a message)."""
     s = ctx.settings
     ref = ctx.next_ref()
     clean_inner = pg_safe_str(inner_path or "") or pg_safe_str(name or "") or ref
@@ -4726,7 +5737,6 @@ def scan_part(ctx, open_fn, name, inner_path, declared=None, compressed=None, en
     index = ctx.list_part(part)
     child = ctx.child(ref)
     child.part = part
-    src = None
     try:
         if encrypted:
             raise ScanFail("object_encrypted")
@@ -4735,9 +5745,10 @@ def scan_part(ctx, open_fn, name, inner_path, declared=None, compressed=None, en
         if (declared is not None and compressed is not None and declared > s.archive_ratio_min_mb * _MB
                 and declared > s.archive_max_ratio * max(1, compressed)):
             raise ScanFail("archive_ratio_exceeded", limit=s.archive_max_ratio)
-        with open_fn() as fh:
-            src = spool_stream(fh.read, clean_name, child, declared=declared, compressed=compressed, archive_entry=True)
-        fields = read_source(src, child)
+        if reader is None and src is None:
+            with open_fn() as fh:
+                src = spool_stream(fh.read, clean_name, child, declared=declared, compressed=compressed, archive_entry=True)
+        fields = reader(child) if reader is not None else read_source(src, child)
         part.update(fields)
     except Stopped:
         raise
@@ -4782,6 +5793,8 @@ def _shape(fields):
         return {k: fields.get(k) for k in _FAILED_KEYS}
     d = {k: fields.get(k) for k in _DONE_KEYS}
     d["meta"] = cap_meta(d.get("meta"))
+    if (d.get("read") or {}).get("why") == "link_only":
+        d.pop("content")                    # the only one that comes without (contract 2026.48.60.41 §4)
     return d
 
 
@@ -4852,6 +5865,16 @@ class Fingerprinted(object):
 
     def __init__(self, fd, st, real, sha, n, head, noatime, name):
         self.fd, self.st, self.real, self.sha, self.n, self.head, self.noatime, self.name = fd, st, real, sha, n, head, noatime, name
+
+    def read(self, ctx, known):
+        src = Source(self.name, path=_fd_path(self.fd, self.real), size=self.n, sha256=self.sha, head=self.head, noatime=self.noatime)
+        try:
+            return read_source(src, ctx, known)
+        finally:
+            src.cleanup()
+
+    def changed(self):
+        return not _same_file(self.st, os.fstat(self.fd))
 
     def close(self):
         if self.fd is not None:
@@ -4937,13 +5960,10 @@ def read_file(obj, held, ctx, known=_ASK):
     """The second pass: read what the first found, unless the installation knows it. Returns the object's own
     fields; its parts are in ctx (some may have gone in pieces already). Raises Stopped, leaving the working files
     to the caller, who may still hand in what is ready."""
-    src = None
     t_begin = time.perf_counter()
     try:
-        src = Source(held.name, path=_fd_path(held.fd, held.real), size=held.n, sha256=held.sha, head=held.head,
-                     noatime=held.noatime)
-        fields = read_source(src, ctx, known)
-        if not _same_file(held.st, os.fstat(held.fd)):
+        fields = held.read(ctx, known)
+        if held.changed():
             raise ScanFail("object_changed")
     except Stopped:
         raise
@@ -4961,8 +5981,6 @@ def read_file(obj, held, ctx, known=_ASK):
             log.warning(kv("object_unexpected", location_id=obj.get("location_id"), error=where(e)[0], where=where(e)[1]))
         return f
     finally:
-        if src is not None:
-            src.cleanup()
         held.close()
         if ctx.source_clock is not None:
             ctx.source_clock.busy += time.perf_counter() - t_begin
@@ -5265,6 +6283,865 @@ def _pg_reset(conn, conns):
         conns.drop()
 
 
+# ---------------------------------------------------------------------------
+# 7.4 a file of a SharePoint library or a OneDrive (note 2026-49-390)
+#   Read through the connection library's handle, signed in as the application, once a queue. Two calls a file: Graph
+#   for the item (its content tag, its size and where its content is), then the content, copied to the worker's
+#   temporary folder while its SHA-256 is taken. From there it is any file: the same lookup, readers and limits.
+#   Nothing is written to a tenant: every call is a GET.
+#   What the queue row gives is two ids, each quoted into the address of one call. No name or path is ever sent.
+#   The content's address carries a key of its own. It is never logged, kept or put in a reason, and the
+#   application's token goes to Graph's own host only.
+# ---------------------------------------------------------------------------
+class _SlowDown(Exception):
+    """The service asked the worker to slow down (429, or 503): how long, where it said."""
+
+    def __init__(self, status, seconds):
+        super().__init__("slow_down")
+        self.status = status
+        self.seconds = seconds
+
+
+class Fetched(object):
+    """A drive's file on the worker's own disk or in memory: what the first pass left for the second."""
+    __slots__ = ("src", "sha", "size", "tag")
+
+    def __init__(self, src, tag):
+        self.src, self.sha, self.size, self.tag = src, src.sha256, src.size, tag
+
+    def read(self, ctx, known):
+        return read_source(self.src, ctx, known)
+
+    def changed(self):
+        return False                # the copy is the worker's own: nothing changes it
+
+    def close(self):
+        if self.src is not None:
+            self.src.cleanup()
+            self.src = None
+
+
+def _retry_after(value):
+    """The seconds a Retry-After asks for, or None: a number, or a date."""
+    v = str(value or "").strip()
+    if re.fullmatch(r"\d{1,9}", v):
+        return float(v)
+    if not v:
+        return None
+    try:
+        from email.utils import parsedate_to_datetime
+        return max(0.0, (parsedate_to_datetime(v) - dt.datetime.now(dt.timezone.utc)).total_seconds())
+    except Exception:
+        return None
+
+
+class _Lane(object):
+    """What asks for its own pace: a mailbox, or everything a drive's queue asks of the service."""
+    __slots__ = ("hold_until", "backoff", "asking", "open", "most", "good")
+
+    def __init__(self, most):
+        self.hold_until = 0.0           # nothing is asked of it before this
+        self.backoff = 0                # answers to slow down, one after the other
+        self.asking = 0                 # threads asking it now, those that wait for it included
+        self.open = 0                   # questions under way
+        self.most = most                # and how many it takes at once, at present
+        self.good = 0                   # good answers since that last changed
+
+
+class GraphSource(object):
+    """One queue's part of Microsoft's cloud: the signed-in handle, what it is asked to slow down for, and the answers
+    being read now. Safe from every downloading thread."""
+
+    AT_ONCE = None                      # the most questions a lane takes at once; None: as many as there are threads
+
+    def __init__(self, source_type, connection, settings, meter, scope_stop):
+        self.source_type = source_type
+        self.connection = connection
+        self.settings = settings
+        self.meter = meter
+        self.stop = scope_stop
+        self.lock = threading.Lock()
+        self.changed = threading.Condition(self.lock)
+        self.handle = None
+        self.graph_host = None
+        self.lanes = {}
+        self.reading = set()            # the answers being read now, so a stop can end them
+        self.unreached = 0              # files running whose content couldn't be reached
+        self.denied_checked = False
+
+    # ---------------------------------------------------------------- the connection
+    def open(self):
+        t = time.perf_counter()
+        try:
+            h = ds_connect_lib.connect(self.source_type, self.connection, ca_file=self.settings.ca_bundle, proxy=self.settings.proxy())
+        except ds_connect_lib.ConnectError as e:
+            raise QueueAbort(e.code, e.params)
+        finally:
+            self.meter.connect(time.perf_counter() - t)
+        self.handle = h
+        self.graph_host = urllib.parse.urlsplit(h.base_url).hostname
+        # the library waits for a 429 or a 503 inside its call, where a stop can't reach it and nothing is counted: the
+        # session says so here first, and the wait is scan's own
+        h.client.hooks["response"].append(self._answered)
+
+    def close(self):
+        self.cancel_all()
+        if self.handle is not None:
+            self.handle.close()
+
+    def cancel_all(self):
+        """A stop: the answers being read now are cut, so a slow download can't hold the stop limit."""
+        with self.lock:
+            now = list(self.reading)
+        for resp in now:
+            try:
+                resp.raw.shutdown()
+            except Exception:
+                pass
+
+    def check_source(self):
+        res = ds_connect_lib.check(self.source_type, self.connection, ca_file=self.settings.ca_bundle, proxy=self.settings.proxy())
+        if res.status != "reachable":
+            raise QueueAbort(res.code, res.params)
+
+    # ---------------------------------------------------------------- slowing down
+    @staticmethod
+    def _answered(resp, **_kw):
+        if resp.status_code in (429, 503):
+            seconds = _retry_after(resp.headers.get("Retry-After"))
+            resp.close()
+            raise _SlowDown(resp.status_code, seconds)
+        return resp
+
+    def lane(self, key):
+        with self.lock:
+            lane = self.lanes.get(key)
+            if lane is None:
+                lane = self.lanes[key] = _Lane(self.AT_ONCE)
+            return lane
+
+    def slow_down(self, e, lane):
+        """Every thread waits as long as the service said, or 2, 4, 8 ... 60 seconds where it didn't. Counted once an
+        answer, with the time it added to the wait."""
+        now = time.monotonic()
+        with self.lock:
+            lane.backoff += 1
+            wait_ = e.seconds if e.seconds is not None else min(60.0, 2.0 ** min(lane.backoff, 6))
+            until = max(lane.hold_until, now + wait_)
+            added = until - max(lane.hold_until, now)
+            if lane.most is not None and lane.hold_until <= now:
+                lane.most, lane.good = max(1, lane.most // 2), 0
+            lane.hold_until = until
+            gave_up = lane.backoff > DRIVE_SLOW_DOWNS_MAX
+        self.meter.throttle(added)
+        if added >= 0.05:
+            log.info(kv("source_asked_to_wait", status=e.status, seconds=round(added, 1), said=e.seconds is not None))
+        if gave_up:
+            raise QueueAbort("service_error", {"host": self.graph_host, "status": e.status, "status_text": "Too Many Requests"
+                                               if e.status == 429 else "Service Unavailable"})
+
+    def answered_well(self, lane):
+        with self.lock:
+            lane.backoff = 0
+            lane.good += 1
+            if lane.most is not None and lane.most < self.AT_ONCE and lane.good >= MAIL_GOOD_ANSWERS:
+                lane.most, lane.good = lane.most + 1, 0
+                self.changed.notify_all()
+
+    def held_for(self):
+        """How long everything that is asked now has to wait: 0 while anything goes on."""
+        now = time.monotonic()
+        with self.lock:
+            return max(0.0, min((x.hold_until - now for x in self.lanes.values() if x.asking), default=0.0))
+
+    @contextlib.contextmanager
+    def turn(self, key, ctx, clock):
+        """One of the questions its lane takes at once, from the question to the answer's last byte."""
+        lane = self.lane(key)
+        t = time.perf_counter()
+        with self.changed:
+            while lane.most is not None and lane.open >= lane.most:
+                ctx.check()
+                self.changed.wait(0.25)
+            lane.open += 1
+        clock.held += time.perf_counter() - t
+        try:
+            yield
+        finally:
+            with self.changed:
+                lane.open -= 1
+                self.changed.notify_all()
+
+    def wait_turn(self, lane, ctx, clock):
+        """Until the service may be asked again. The wait is counted as slowing down, not as the source's or the
+        worker's own time."""
+        while True:
+            left = lane.hold_until - time.monotonic()
+            if left <= 0:
+                return
+            ctx.check()
+            self.rest(min(left, 0.25), clock)
+
+    @staticmethod
+    def rest(seconds, clock):
+        t = time.perf_counter()
+        time.sleep(seconds)
+        clock.held += time.perf_counter() - t
+
+    # ---------------------------------------------------------------- one call
+    def get(self, url, ctx, clock, headers=None, params=None, stream=False, lane=None):
+        """One GET, its slow-downs waited for and a passing fault tried again. Returns the response; raises Stopped,
+        QueueAbort, or ds_connect_lib.ConnectError when the service can't be asked."""
+        lane = self.lane(lane)
+        with self.lock:
+            lane.asking += 1
+        try:
+            return self._get(url, ctx, clock, headers, params, stream, lane)
+        finally:
+            with self.lock:
+                lane.asking -= 1
+
+    def _get(self, url, ctx, clock, headers, params, stream, lane):
+        faults = 0
+        own = urllib.parse.urlsplit(url).hostname == self.graph_host
+        while True:
+            self.wait_turn(lane, ctx, clock)
+            ctx.check()
+            fault = None
+            t = time.perf_counter()
+            try:
+                h = dict(headers or {})
+                if own:
+                    h.update(self.handle.token.auth())
+                resp = self.handle.call("GET", url, headers=h, params=params, stream=stream)
+                self.answered_well(lane)
+                return resp
+            except _SlowDown as e:
+                self.slow_down(e, lane)
+            except ds_connect_lib.ConnectError as e:
+                fault = e
+            finally:
+                clock.wait += time.perf_counter() - t
+            if fault is not None:
+                ctx.check()
+                faults += 1
+                if fault.code not in DRIVE_FAULTS or faults > DRIVE_FAULTS_MAX:
+                    raise fault
+                self.pause(DRIVE_FAULT_WAIT_SEC * 3 ** (faults - 1), ctx, clock)
+
+    def pause(self, seconds, ctx, clock):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            ctx.check()
+            self.rest(min(0.25, max(0.0, until - time.monotonic())), clock)
+
+    def denied(self, ctx):
+        """The first refusal of a queue: is it the object's, or has the application lost its permission?"""
+        with self.lock:
+            first, self.denied_checked = not self.denied_checked, True
+        if first:
+            self.check_source()
+
+
+def first_pass(obj, ctx, source, fetch):
+    """What fetch(clock) brings, or the fields of a failure. Raises Stopped, and QueueAbort when the service can't be used."""
+    clock = ctx.source_clock or SourceClock()
+    t_begin = time.perf_counter()
+    try:
+        got = fetch(clock)
+        with source.lock:
+            source.unreached = 0
+        return got
+    except (Stopped, QueueAbort, MemoryError):
+        raise
+    except ScanFail as e:
+        return failed_from(e)
+    except ds_connect_lib.ConnectError as e:
+        # the service, or the host its content comes from, can't be asked: this object's trouble, or everyone's?
+        with source.lock:
+            source.unreached += 1
+            many = source.unreached >= DRIVE_UNREACHED_MAX
+        if many:
+            raise QueueAbort(e.code, e.params)
+        source.check_source()
+        return _failed(reason("object_unreadable", reason="its content couldn't be downloaded (%s)" % e.code))
+    except Exception as e:
+        f = failed_from(e)
+        if f["code"] == "unexpected":
+            log.warning(kv("object_unexpected", location_id=obj.get("location_id"), error=where(e)[0], where=where(e)[1]))
+        return f
+    finally:
+        clock.busy += time.perf_counter() - t_begin - clock.held
+
+
+class DriveSource(GraphSource):
+    """One queue's SharePoint or OneDrive."""
+
+    ITEM = "id,size,cTag,lastModifiedDateTime,file,folder,package,deleted,malware,@microsoft.graph.downloadUrl"
+
+    @staticmethod
+    def tag(d, by_parts):
+        """What the database compares to know whether the content is another (contract 2026.48.60.41 §4): Microsoft's cTag;
+        or, where discovery's list had none and it said so (tag_by parts), the size, the last change and Microsoft's hash."""
+        if not by_parts:
+            return str(d["cTag"])[:200] if d.get("cTag") else None
+        hashes = d["file"].get("hashes") if isinstance(d["file"].get("hashes"), dict) else {}
+        parts = (d.get("size"), d.get("lastModifiedDateTime"), hashes.get("quickXorHash"))
+        return "|".join(str(x) for x in parts)[:200] if all(x is not None for x in parts) else None
+
+    def item(self, ids, ctx, clock):
+        """The item as Graph has it now: {size, tag, url}. Raises ScanFail where there is no content to read."""
+        url = "%s/v1.0/drives/%s/items/%s" % (self.handle.base_url, urllib.parse.quote(ids[0], safe=""), urllib.parse.quote(ids[1], safe=""))
+        resp = self.get(url, ctx, clock, params={"$select": self.ITEM})
+        code = resp.status_code
+        if code in (404, 410):
+            raise ScanFail("object_gone")
+        if code == 401:
+            raise QueueAbort("token_rejected", {})
+        if code == 403:
+            self.denied(ctx)
+            raise ScanFail("object_unreadable", reason="permission denied")
+        if code == 423:
+            raise ScanFail("object_unreadable", reason="the service has it locked")
+        if code != 200:
+            raise ScanFail("object_unreadable", reason="the service answered %d" % code)
+        try:
+            d = resp.json()
+        except ValueError:
+            d = None
+        if not isinstance(d, dict):
+            raise ScanFail("object_unreadable", reason="the service's answer isn't an item")
+        if d.get("deleted") is not None:
+            raise ScanFail("object_gone")
+        if d.get("malware") is not None:
+            raise ScanFail("object_unreadable", reason="Microsoft holds it back as malware")
+        if not isinstance(d.get("file"), dict):
+            raise ScanFail("object_unreadable", reason="not a file")
+        size = d.get("size") if isinstance(d.get("size"), int) and d["size"] >= 0 else None
+        return {"size": size, "tag": self.tag(d, ids[2]), "url": d.get("@microsoft.graph.downloadUrl") or url + "/content"}
+
+
+class DriveBody(object):
+    """The content of one file, read once from the start to its end. An answer that breaks off is asked for again from
+    where it broke, and only if it is still the same content."""
+
+    def __init__(self, drive, ids, item, ctx, clock, begun_at):
+        self.drive, self.ids, self.item, self.ctx, self.clock = drive, ids, item, ctx, clock
+        self.begun_at = begun_at
+        self.resp = None
+        self.pos = 0
+        self.total = None
+        self.etag = None
+        self.again = 0
+
+    def _ask(self):
+        """The content from self.pos on. Redirects are followed here: the token goes to Graph's host only."""
+        url, fresh = self.item["url"], False
+        for _hop in range(6):
+            if urllib.parse.urlsplit(url).scheme != "https":
+                raise ScanFail("object_unreadable", reason="the service gave an address that isn't https")
+            headers = {"Accept-Encoding": "identity"}
+            if self.pos:
+                headers["Range"] = "bytes=%d-" % self.pos
+                if self.etag and not self.etag.startswith("W/"):
+                    headers["If-Range"] = self.etag
+            resp = self.drive.get(url, self.ctx, self.clock, headers=headers, stream=True)
+            code = resp.status_code
+            if code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                url = urllib.parse.urljoin(url, resp.headers["Location"])
+                resp.close()
+                continue
+            if code in (401, 403, 404, 410) and not fresh:
+                # the address has run out, or the file has gone: Graph says which
+                resp.close()
+                fresh = True
+                now = self.drive.item(self.ids, self.ctx, self.clock)
+                if self.pos and (now["tag"] is None or now["tag"] != self.item["tag"]):
+                    raise ScanFail("object_changed")
+                self.item = now
+                url = now["url"]
+                continue
+            return resp
+        raise ScanFail("object_unreadable", reason="the service sent the worker from address to address")
+
+    def open(self):
+        resp = self._ask()
+        code = resp.status_code
+        try:
+            if code == 416 and self.pos and self.total is None:
+                resp.close()
+                return False
+            if code not in (200, 206):
+                if code in (404, 410):
+                    raise ScanFail("object_gone")
+                raise ScanFail("object_unreadable", reason="permission denied" if code in (401, 403) else "the service answered %d" % code)
+            etag = resp.headers.get("ETag")
+            if self.pos:
+                m = re.match(r"bytes (\d+)-\d+/(\d+|\*)$", resp.headers.get("Content-Range") or "")
+                if code != 206 or m is None or int(m.group(1)) != self.pos:
+                    raise ScanFail("object_changed")
+                if (self.total is not None and m.group(2) != "*" and int(m.group(2)) != self.total) or (self.etag and etag and etag != self.etag):
+                    raise ScanFail("object_changed")
+            else:
+                n = resp.headers.get("Content-Length")
+                self.total = int(n) if n and n.isdigit() and not resp.headers.get("Content-Encoding") else None
+                self.etag = etag
+                if self.total is not None and self.total > self.ctx.settings.object_max_mb * _MB:
+                    raise ScanFail("object_too_large", limit_mb=self.ctx.settings.object_max_mb)
+        except ScanFail:
+            resp.close()
+            raise
+        with self.drive.lock:
+            self.drive.reading.add(resp)
+        self.resp = resp
+        return True
+
+    def read(self, _n):
+        """The next bytes, b'' at the end: spool_stream's read."""
+        clock = self.clock
+        while True:
+            self.ctx.check()
+            if self.total is not None and self.pos >= self.total:
+                return b""
+            if self.resp is None and not self.open():
+                return b""
+            t = time.perf_counter()
+            try:
+                chunk = self.resp.raw.read(DRIVE_CHUNK)
+                broke = not chunk and self.total is not None and self.pos < self.total
+            except Exception as e:
+                if isinstance(e, MemoryError):
+                    raise
+                chunk, broke = b"", True
+            finally:
+                t2 = time.perf_counter()
+                clock.wait += t2 - t
+            if chunk:
+                if clock.first_byte is None:
+                    clock.first_byte = max(0.0, t2 - self.begun_at - clock.held)     # what the service took, not what it asked for
+                else:
+                    clock.flow += t2 - t
+                clock.bytes += len(chunk)
+                self.pos += len(chunk)
+                self.ctx.add_bytes_read(len(chunk))
+                return chunk
+            self.done()
+            if not broke:
+                return b""
+            self.ctx.check()                    # a stop cut it
+            self.again += 1
+            if self.again > DRIVE_AGAIN_MAX:
+                raise ScanFail("object_unreadable", reason="the download broke off %d times" % self.again)
+            self.drive.pause(DRIVE_FAULT_WAIT_SEC * self.again, self.ctx, clock)
+
+    def done(self):
+        resp, self.resp = self.resp, None
+        if resp is not None:
+            with self.drive.lock:
+                self.drive.reading.discard(resp)
+            resp.close()
+
+
+def _drive_ids(obj):
+    """(drive id, item id, whether its tag is written by its parts) from the queue's element."""
+    src = obj.get("source") if isinstance(obj.get("source"), dict) else {}
+    ids = tuple(str(src.get(k) or "") for k in ("drive_id", "item_id"))
+    if not all(re.fullmatch(r"[A-Za-z0-9!_-]{1,400}", i) for i in ids):       # as Microsoft writes them, and nothing that could lead elsewhere
+        raise ScanFail("object_unreadable", reason="the object has no usable drive and item id")
+    return ids + (src.get("tag_by") == "parts",)
+
+
+def fetch_drive_file(obj, ctx, drive):
+    """The first pass over a drive's file. Its tag is Graph's from before the content was asked for, never after."""
+    def fetch(clock):
+        t_begin = time.perf_counter()
+        ids = _drive_ids(obj)
+        clock.begun = True
+        item = drive.item(ids, ctx, clock)
+        if item["size"] is not None and item["size"] > ctx.settings.object_max_mb * _MB:
+            raise ScanFail("object_too_large", limit_mb=ctx.settings.object_max_mb)
+        body = DriveBody(drive, ids, item, ctx, clock, t_begin)
+        try:
+            src = spool_stream(body.read, str(obj.get("name") or ""), ctx, declared=item["size"], memory=DRIVE_MEMORY_BYTES)
+        finally:
+            body.done()
+        return Fetched(src, body.item["tag"])
+    return first_pass(obj, ctx, drive, fetch)
+
+
+# ---------------------------------------------------------------------------
+# 7.5 a message of a mailbox (notes 2026-49-390 §2 and 2026-49-400; contract 2026.48.60.41 §4)
+#   Messages that lie together in the queue are asked for together, fifty in one question, by the dates of the first and
+#   the last; one that didn't come that way is asked for alone. Then a message's attachments, one by one, each copied
+#   to the worker's temporary folder while its SHA-256 is taken.
+#   A mailbox takes MAIL_AT_ONCE questions at a time from one application. Two queues may meet in one, so a mailbox
+#   that asks to slow down is asked half as many at once from then on, and one more after every 200 good answers.
+#   A subject, a name, an address and an id are the customer's: none is logged or put in a reason.
+# ---------------------------------------------------------------------------
+class GraphMail(Mail):
+    """A message as Graph gives it."""
+
+    def __init__(self, doc):
+        super().__init__()
+        self.doc = doc
+        body = doc.get("body") if isinstance(doc.get("body"), dict) else {}
+        self.html = str(body.get("contentType") or "").lower() != "text"
+        self.content = body.get("content") if isinstance(body.get("content"), str) else ""
+        self.fields = {"subject": str(doc.get("subject") or "").strip(), "from": self._people(doc.get("from") or doc.get("sender")),
+                       "to": self._people(doc.get("toRecipients")), "cc": self._people(doc.get("ccRecipients")),
+                       "bcc": self._people(doc.get("bccRecipients")), "date": _mail_date(str(doc.get("sentDateTime") or ""))}
+
+    @staticmethod
+    def _people(who):
+        pairs = []
+        for w in who if isinstance(who, list) else [who]:
+            a = w.get("emailAddress") if isinstance(w, dict) else None
+            if isinstance(a, dict):
+                pairs.append((str(a.get("name") or ""), str(a.get("address") or "")))
+        return _mail_people(pairs)
+
+    def body(self, ctx, emit):
+        pieces = (self.content[i:i + _MB] for i in range(0, len(self.content), _MB))
+        if self.html:
+            _html_rows(pieces, emit, ctx)
+        else:
+            _plain_rows(pieces, emit, ctx)
+
+
+class FetchedMail(object):
+    """A message and its attachments, here to be read: what the first pass left for the second."""
+    __slots__ = ("mail", "sha", "size", "tag")
+
+    def __init__(self, mail, ctx):
+        self.mail, self.tag = mail, None
+        self.sha, self.size = mail.fingerprint(ctx)
+
+    def read(self, ctx, known):
+        return read_mail_object(self.mail, ctx, known)
+
+    def changed(self):
+        return False
+
+    def close(self):
+        self.mail.close()
+
+
+class MailBatch(object):
+    """Messages of one folder that lie together in the queue: asked for in one question, by the first of them that is read.
+    The next thread to need one doesn't wait idle: it asks for the batch after it first."""
+
+    def __init__(self, user, folder):
+        self.user, self.folder = user, folder
+        self.wanted = {}                # message id -> when it was received, as the queue has them
+        self.docs = {}                  # message id -> what Graph gave, until it is taken
+        self.lock = threading.Lock()
+        self.begun = False
+        self.ended = threading.Event()
+        self.next = None
+
+    def begin(self):
+        with self.lock:
+            mine, self.begun = not self.begun, True
+        return mine
+
+    def take(self, message_id, source, ctx, clock):
+        """The message, or None when it didn't come with the others."""
+        if self.begin():
+            source.ask_batch(self, ctx, clock)
+        else:
+            after = self.next
+            for _i in range(MAIL_BATCHES_AHEAD):
+                if after is None or self.ended.is_set():
+                    break
+                if after.begin():
+                    source.ask_batch(after, ctx, clock)
+                    break
+                after = after.next
+            while not self.ended.wait(0.1):
+                ctx.check()
+        with self.lock:
+            return self.docs.pop(message_id, None)
+
+
+def mail_batches(objs):
+    """Puts the messages of one page of the queue that can be asked for together into batches."""
+    last = None
+    for obj in objs:
+        try:
+            ids = _mail_ids(obj)
+        except ScanFail:
+            continue
+        if ids[3] is None or obj.get("suspect"):
+            continue
+        if last is None or (last.user, last.folder) != ids[:2] or len(last.wanted) >= MAIL_BATCH:
+            batch = MailBatch(ids[0], ids[1])
+            if last is not None:
+                last.next = batch
+            last = batch
+        last.wanted[ids[2]] = ids[3]
+        obj["_batch"] = last
+
+
+_MAIL_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?=(\.\d+)?Z$)")
+
+
+def _mail_ids(obj):
+    """(user id, folder id, message id, when it was received or None) from the queue's element."""
+    src = obj.get("source") if isinstance(obj.get("source"), dict) else {}
+    user, folder, message = (str(src.get(k) or "") for k in ("user_id", "folder_id", "message_id"))
+    if not (re.fullmatch(r"[A-Za-z0-9-]{1,100}", user) and all(re.fullmatch(r"[A-Za-z0-9+/_=-]{1,1000}", i) for i in (folder, message))):
+        raise ScanFail("object_unreadable", reason="the object has no usable mailbox, folder and message id")
+    m = _MAIL_TIME_RE.match(str(src.get("received") or ""))
+    return user, folder, message, m.group(0) if m else None
+
+
+class MailSource(GraphSource):
+    """One queue's mailboxes."""
+
+    AT_ONCE = MAIL_AT_ONCE
+    FIELDS = "id,subject,from,sender,toRecipients,ccRecipients,bccRecipients,sentDateTime,hasAttachments,body"
+    PREFER = {"Prefer": 'IdType="ImmutableId"'}         # the ids discovery handed in: they stay when a message is moved
+    NO_MAILBOX = ("mailboxnotenabledforrestapi", "mailboxnothostedinexchangeonline", "errorinvaliduser", "request_resourcenotfound",
+                  "resourcenotfound")
+
+    def url(self, user, *rest):
+        return "%s/v1.0/users/%s/%s" % (self.handle.base_url, urllib.parse.quote(user, safe=""),
+                                        "/".join(x if x.startswith("$") else urllib.parse.quote(x, safe="") for x in rest))
+
+    def answer(self, url, user, ctx, clock, params=None):
+        """(status, the answer's document, or None where it isn't one). One that breaks off is asked for again."""
+        clock.begun = True
+        for again in range(DRIVE_FAULTS_MAX + 1):
+            with self.turn(user, ctx, clock):
+                resp = self.get(url, ctx, clock, headers=self.PREFER, params=params, stream=True, lane=user)
+                body = self.whole(resp, ctx, clock)
+            if body is not None:
+                try:
+                    doc = json.loads(body) if body else None
+                except ValueError:
+                    doc = None
+                return resp.status_code, doc if isinstance(doc, dict) else None
+            ctx.check()
+            self.pause(DRIVE_FAULT_WAIT_SEC * (again + 1), ctx, clock)
+        raise ScanFail("object_unreadable", reason="the service's answer broke off %d times" % (DRIVE_FAULTS_MAX + 1))
+
+    def whole(self, resp, ctx, clock):
+        """An answer's bytes, or None where it broke off."""
+        if clock.first_byte is None:
+            clock.first_byte = resp.elapsed.total_seconds()
+        out, n = [], 0
+        t = time.perf_counter()
+        with self.lock:
+            self.reading.add(resp)
+        try:
+            for chunk in resp.iter_content(_MB):
+                ctx.check()
+                n += len(chunk)
+                if n > MAIL_ANSWER_MAX:
+                    raise ScanFail("object_too_large", limit_mb=MAIL_ANSWER_MAX // _MB)
+                out.append(chunk)
+                clock.bytes += len(chunk)
+                ctx.add_bytes_read(len(chunk))
+        except (ScanFail, Stopped, MemoryError):
+            raise
+        except Exception:
+            return None
+        finally:
+            took = time.perf_counter() - t
+            clock.wait += took
+            clock.flow += took
+            with self.lock:
+                self.reading.discard(resp)
+            resp.close()
+        return b"".join(out)
+
+    def refused(self, code, doc, ctx, what="the service"):
+        """What an answer that isn't the message says: raises."""
+        said = str(((doc or {}).get("error") or {}).get("code") or "").lower() if isinstance((doc or {}).get("error"), dict) else ""
+        if code in (404, 410):
+            if said in self.NO_MAILBOX:
+                raise ScanFail("object_unreadable", reason="the service has no such mailbox")
+            raise ScanFail("object_gone")
+        if code == 401:
+            raise QueueAbort("token_rejected", {})
+        if code == 403:
+            self.denied(ctx)
+            raise ScanFail("object_unreadable", reason="permission denied")
+        raise ScanFail("object_unreadable", reason="the service answered %d" % code)
+
+    # ---------------------------------------------------------------- the messages
+    def ask_batch(self, batch, ctx, clock):
+        """The messages of a batch. What doesn't come stays out, and is asked for alone."""
+        try:
+            times = sorted(batch.wanted.values())
+            end = dt.datetime.strptime(times[-1], "%Y-%m-%dT%H:%M:%S") + dt.timedelta(seconds=1)     # Graph shows whole seconds and holds parts
+            params = {"$filter": "receivedDateTime ge %sZ and receivedDateTime lt %sZ" % (times[0], end.strftime("%Y-%m-%dT%H:%M:%S")),
+                      "$orderby": "receivedDateTime", "$top": str(len(batch.wanted)), "$select": self.FIELDS}
+            url = self.url(batch.user, "mailFolders", batch.folder, "messages")
+            left = set(batch.wanted)
+            while left:
+                code, doc = self.answer(url, batch.user, ctx, clock, params=params)
+                if code != 200 or doc is None:
+                    return
+                rows = [m for m in doc.get("value") or [] if isinstance(m, dict)]
+                came = [m for m in rows if m.get("id") in left]
+                with batch.lock:
+                    batch.docs.update((m["id"], m) for m in came)
+                left.difference_update(m["id"] for m in came)
+                url, params = self.next_page(doc), None
+                if url is None or len(came) * 4 < len(rows):        # most of what lies there isn't in the queue
+                    return
+        except (ScanFail, ds_connect_lib.ConnectError, ValueError):
+            pass
+        finally:
+            batch.ended.set()
+
+    def next_page(self, doc):
+        """The address of an answer's next page: Graph's own host only."""
+        url = str(doc.get("@odata.nextLink") or "")
+        p = urllib.parse.urlsplit(url)
+        return url if p.scheme == "https" and p.hostname == self.graph_host else None
+
+    def message(self, ids, batch, ctx, clock):
+        doc = batch.take(ids[2], self, ctx, clock) if batch is not None else None
+        if doc is None:
+            code, doc = self.answer(self.url(ids[0], "messages", ids[2]), ids[0], ctx, clock, params={"$select": self.FIELDS})
+            if code != 200 or doc is None:
+                self.refused(code, doc, ctx)
+        return GraphMail(doc)
+
+    # ---------------------------------------------------------------- what is attached
+    def attach(self, mail, ids, ctx, clock):
+        """The message's attachments: files and messages on the worker's disk, a link by its name alone."""
+        limit = ctx.settings.archive_max_entries
+        url, params = self.url(ids[0], "messages", ids[2], "attachments"), {"$select": "id,name,contentType,size,isInline"}
+        listed = []
+        while url:
+            code, doc = self.answer(url, ids[0], ctx, clock, params=params)
+            if code != 200 or doc is None:
+                self.refused(code, doc, ctx)
+            listed += [a for a in doc.get("value") or [] if isinstance(a, dict)]
+            if len(listed) > limit:
+                raise ScanFail("archive_too_many_entries", limit=limit)
+            url, params = self.next_page(doc), None
+        for a in listed:
+            kind = str(a.get("@odata.type") or "").rsplit(".", 1)[-1].lower()
+            name = str(a.get("name") or "")
+            if a.get("isInline") is True and str(a.get("contentType") or "").lower().startswith("image/"):
+                mail.about["pictures"] = mail.about.get("pictures", 0) + 1
+                continue
+            if kind == "referenceattachment":
+                mail.attachments.append(Attachment("link", name))
+                continue
+            try:
+                mail.attachments.append(self.attached(a, kind, name, ids, ctx, clock))
+            except ScanFail as e:
+                if e.whole_archive:
+                    raise
+                mail.attachments.append(Attachment("failed", name, fields=failed_from(e)))
+        mail.name_attachments()
+
+    def attached(self, a, kind, name, ids, ctx, clock):
+        s = ctx.settings
+        declared = a.get("size") if isinstance(a.get("size"), int) and a["size"] >= 0 else None
+        if declared is not None and declared > s.archive_entry_max_mb * _MB:
+            raise ScanFail("object_too_large", limit_mb=s.archive_entry_max_mb)
+        url = self.url(ids[0], "messages", ids[2], "attachments", str(a.get("id") or "-"), "$value")
+        for again in range(DRIVE_FAULTS_MAX + 1):
+            with self.turn(ids[0], ctx, clock):
+                resp = self.get(url, ctx, clock, headers=dict(self.PREFER, **{"Accept-Encoding": "identity"}), stream=True, lane=ids[0])
+                if resp.status_code != 200:
+                    body = self.whole(resp, ctx, clock)
+                    try:
+                        doc = json.loads(body or b"null")
+                    except ValueError:
+                        doc = None
+                    self.refused(resp.status_code, doc if isinstance(doc, dict) else None, ctx)
+                src = self.spool(resp, name, ctx, clock, declared)
+            if src is not None:
+                break
+            ctx.check()
+            self.pause(DRIVE_FAULT_WAIT_SEC * (again + 1), ctx, clock)
+        else:
+            raise ScanFail("object_unreadable", reason="the download broke off %d times" % (DRIVE_FAULTS_MAX + 1))
+        if kind != "itemattachment":
+            return Attachment("file", name, src=src)
+        try:
+            head = src.head.lstrip(codecs.BOM_UTF8 + b" \r\n\t")[:20].upper()
+            for word, type_ in ((b"BEGIN:VCALENDAR", "calendar"), (b"BEGIN:VCARD", "contact")):
+                if head.startswith(word):
+                    item = Attachment("item", name, src=src, type_=type_)
+                    src.cleanup()
+                    item.src = None
+                    return item
+            inner = MimeMail.of(src, ctx, own=True)
+            return Attachment("message", name or inner.fields.get("subject"), mail=inner)
+        except BaseException:
+            src.cleanup()
+            raise
+
+    def spool(self, resp, name, ctx, clock, declared):
+        """An attachment's bytes on the worker's disk or in memory; None where the answer broke off before its end."""
+        n = resp.headers.get("Content-Length")
+        total = int(n) if n and n.isdigit() and not resp.headers.get("Content-Encoding") else None
+        got = [0]
+        broke = [False]
+        with self.lock:
+            self.reading.add(resp)
+
+        def read(_n):
+            t = time.perf_counter()
+            try:
+                chunk = resp.raw.read(DRIVE_CHUNK, decode_content=True)
+            except MemoryError:
+                raise
+            except Exception:
+                chunk, broke[0] = b"", True
+            took = time.perf_counter() - t
+            clock.wait += took
+            clock.flow += took
+            clock.bytes += len(chunk)
+            got[0] += len(chunk)
+            ctx.add_bytes_read(len(chunk))
+            return chunk
+        try:
+            src = spool_stream(read, name, ctx, declared=declared, archive_entry=True, memory=DRIVE_MEMORY_BYTES)
+        finally:
+            with self.lock:
+                self.reading.discard(resp)
+            resp.close()
+        if broke[0] or (total is not None and got[0] < total):
+            src.cleanup()
+            return None
+        return src
+
+
+def fetch_message(obj, ctx, source):
+    """The first pass over a mailbox's message: the message, its attachments and its fingerprint. Returns a FetchedMail or
+    the fields of a failure; raises Stopped, and QueueAbort when the service can't be used."""
+    mail = None
+
+    def fetch(clock):
+        nonlocal mail
+        ids = _mail_ids(obj)
+        mail = source.message(ids, obj.pop("_batch", None), ctx, clock)
+        if mail.doc.get("hasAttachments") is True:
+            source.attach(mail, ids, ctx, clock)
+        mail.doc = None
+        return FetchedMail(mail, ctx)
+    got = None
+    try:
+        got = first_pass(obj, ctx, source, fetch)
+        return got
+    finally:
+        if mail is not None and not isinstance(got, FetchedMail):
+            mail.close()
+
+
+# by type: what a queue of it is opened as, and its first pass
+CLOUD_SOURCES = dict([(t, (DriveSource, fetch_drive_file)) for t in DRIVE_TYPES] + [(t, (MailSource, fetch_message)) for t in MAIL_TYPES])
+
+
 # ===========================================================================
 # 8. THE DATABASE (standard §5)
 #   One long-lived connection of the worker's own for LISTEN, with TCP keepalives and a cheap
@@ -5301,6 +7178,7 @@ class Db(object):
         self.missing = []           # what the contract check found missing
         self.checked = False        # the contract has been checked at least once since the link came up
         self.base_ok = False        # ... and the base holds: the worker may check in (standard 2026-49-105 §3)
+        self.takes_group = False    # the check-in and the ask for work have the argument for a worker's group
         self.optional = set()       # the calls of CONTRACT_OPTIONAL the database has (standard 2026-49-187 §1.3)
         self.server_start = None    # when the server last started: a lost call counts only if the database stayed up
 
@@ -5383,7 +7261,9 @@ class Db(object):
             raise ValueError("not in the contract")
         if self.pool is None:
             raise DbAway("closed")
-        names = [k for k in params if k in spec]
+        names = list(params)
+        if not set(names) <= set(spec) | ({"v_worker_group"} if fn in CONTRACT_GROUP else set()):
+            raise ValueError("an argument that isn't in the contract")       # never left out in silence
         sql_text = "select sentinel.%s(%s)" % (fn, ", ".join("%s => $%d::%s" % (k, i + 1, PARAM_TYPES[k]) for i, k in enumerate(names)))
         args = [params[k] for k in names]
         try:
@@ -5445,6 +7325,7 @@ class Db(object):
         self.missing = missing
         self.optional = set(fn for fn, params in CONTRACT_OPTIONAL.items()
                             if any(set(params) <= names and can for names, can in found.get(fn, [])))
+        self.takes_group = all(any("v_worker_group" in names and can for names, can in found.get(fn, [])) for fn in CONTRACT_GROUP)
         self.base_ok = not any(m.split(".")[0].split(" ")[0] in CONTRACT_BASE for m in missing)
         self.checked = True
         return missing
@@ -5479,9 +7360,10 @@ def scan_reads(file_roots):
     except Exception:
         available = {}
     out = []
+    old = tuple(int(x) for x in re.findall(r"\d+", lib_version())[:3]) < CLOUD_LIBRARY
     for t in SCAN_SOURCE_TYPES:
         info = available.get(t)
-        if info is None:
+        if info is None or (old and t in DRIVE_TYPES + MAIL_TYPES):
             why = "not_in_library"
         elif not info.available:
             why = "driver_missing"
@@ -5569,12 +7451,16 @@ def load_readers(step_done=None):
     return failed
 
 
-def scan_report(settings=None, env=None):
-    """The report document sent at check-in and again when it changes: the same function as the log's."""
+def scan_report(settings=None, env=None, group_key=None):
+    """The report document sent at check-in and again when it changes: the same function as the log's. group_key: the key the
+    check-in answered, shown for DS_WORKER_GROUP where it isn't set (standard 2026-49-342 §1.4)."""
     title = {"worker": "scan", "version": VERSION, "connect": lib_version(), "python": sys.version.split()[0]}
     env = os.environ if env is None else env
     doc, _lines = worker_report(title, SETTINGS_SPEC, SECRET_FILES, env=env, required=REQUIRED_SETTINGS,
                                 reads=scan_reads_from_env(env), loaded=scan_loaded(env), standard=STANDARD_EDITION)
+    for item in doc["settings"]:
+        if item["name"] == "DS_WORKER_GROUP":
+            item["value"] = worker_group(env) or group_key
     return doc
 
 
@@ -5710,6 +7596,9 @@ class Worker(object):
         self.set_aside = None
         self.in_hand_taken = None       # whether the database takes in_hand in a renewal's progress: None until tried
         self.contract = None            # the edition the check-in's answer names, as four numbers; None where it names none
+        self.group_key = None           # the worker's group, as the check-in's answer names it
+        self.group_waited = False       # DS_WORKER_GROUP is set and this database couldn't take a group
+        self.report_due = False
         self.loading = None             # (step, steps) while the readers' libraries load; None once loaded
         self.loaded = False
         self.release_notes = release_notes_file()
@@ -5732,7 +7621,13 @@ class Worker(object):
     @property
     def ready(self):
         return (self.db.up and self.contract_ok and self.worker_id is not None and self.dir_problem is None and self.set_aside is None
-                and self.loaded and not self.closing)
+                and self.loaded and not self.closing and not self.group_waits and not self.group_waited)
+
+    @property
+    def group_waits(self):
+        """The safety rule of standard 2026-49-342 §1.2: a worker told its group, on a database that can't take one, takes no
+        work. The database would put it in the first group, where it would be given any run's work."""
+        return self.s.worker_group is not None and self.db.checked and not self.db.takes_group
 
     def health(self):
         problem = None
@@ -5743,6 +7638,8 @@ class Worker(object):
                 problem = health_item("reconnecting")
             elif not self.contract_ok and self.db.missing:
                 problem = health_item("contract_missing", missing=list(self.db.missing)[:20])
+            elif self.group_waits:
+                problem = health_item("worker_group_not_taken")
             elif self.dir_problem:
                 problem = health_item("folder_unusable", setting=self.dir_problem["setting"], step=self.dir_problem["step"])
             elif self.set_aside is not None:
@@ -5762,7 +7659,7 @@ class Worker(object):
 
     def status_json(self):
         return {"worker": {"name": self.s.service, "type": WORKER_TYPE, "version": self.version, "worker_id": self.worker_id,
-                           "status": self.status, "step": self.step, "standard": STANDARD},
+                           "status": self.status, "step": self.step, "standard": STANDARD, "worker_group": self.group_key},
                 "database": {"up": self.db.up, "contract_ok": self.contract_ok, "missing": list(self.db.missing)},
                 "holding": self.queue.holding() if self.queue is not None else None,
                 "health": self.health()}
@@ -5836,7 +7733,7 @@ class Worker(object):
                 n = await self.loop.run_in_executor(self.executor, remove_old_run_logs, self.s)
                 if n:
                     log.info(kv("run_logs_removed", files=n, days=self.s.log_run_days))
-            if self.db.up and not self.contract_ok and time.monotonic() >= self.contract_next:
+            if self.db.up and (not self.contract_ok or self.group_waits) and time.monotonic() >= self.contract_next:
                 try:
                     missing = await self.db.check_contract()
                 except DbAway:
@@ -5847,14 +7744,23 @@ class Worker(object):
                         log.error(kv("contract_missing", missing=",".join(missing)))
                         last_missing = list(missing)
                     self.step = "contract_missing"
+                    self.contract_ok = False
                     self.contract_next = time.monotonic() + self._contract_wait()
                 else:
                     if last_missing:
                         log.info(kv("contract_ok"))
                     last_missing = None
                     self.contract_ok = True
+                    if self.group_waits:
+                        if not self.group_waited:
+                            self.group_waited = True
+                            log.warning(kv("worker_group_not_taken", variable="DS_WORKER_GROUP", work="none_until_the_database_can"))
+                        self.contract_next = time.monotonic() + CONTRACT_RECHECK_SEC
                     self.db_ready.set()
                     self.wake.set()
+            if self.report_due and self.contract_ok and self.db.up:
+                self.report_due = False
+                await self.send_report()
             await self._sleep_or_wake(1.0)
 
     async def check_folders(self):
@@ -5919,12 +7825,15 @@ class Worker(object):
 
     def fatal_not_service(self):
         log.error(kv("not_service", db_user=self.s.db_user))
-        self.exit_code = 1
+        self.fatal(1)
+
+    def fatal(self, code):
+        self.exit_code = code
         self.closing = True
         if self.done is not None:
             self.done.set()
         if self.request_exit is not None:
-            self.request_exit(1)
+            self.request_exit(code)
 
     # ---------------------------------------------------------------- check-in and heartbeat
     async def checkin(self):
@@ -5933,9 +7842,13 @@ class Worker(object):
         while self.worker_id is None and not self.done.is_set():
             try:
                 await self.wait_base()
+                shown = self.s.worker_group or self.group_key
                 ans = await self.db.call("sys_post_worker_checkin", v_worker_type=WORKER_TYPE, v_worker_name=self.s.service,
                                          v_worker_version=self.version, v_address=self.s.external_host, v_port=self.s.port,
-                                         v_capabilities=self.capabilities, v_report=self.report())
+                                         v_capabilities=self.capabilities, v_report=self.report(), **self.group_sent())
+                group = ans.get("worker_group")
+                self.group_key = str(group["key"]) if isinstance(group, dict) and group.get("key") else None
+                self.report_due = self.group_key is not None and self.group_key != shown      # the report names it from now
                 self.worker_id = int(ans["worker_id"])
                 self.status = "starting"
                 self.contract = _contract_numbers(ans.get("contract"))
@@ -5945,7 +7858,7 @@ class Worker(object):
                 log.info(kv("checked_in", worker_id=self.worker_id, types=",".join(self.capabilities[STAGE]["types"]) or "-",
                             contract=".".join(str(n) for n in self.contract) if self.contract else "not_named",
                             in_hand={True: "sent", False: "not_sent"}.get(self.in_hand_taken, "tried_once"),
-                            source="sent" if self.source_taken() else "not_sent",
+                            source="sent" if self.source_taken() else "not_sent", worker_group=self.group_key or "-",
                             report=ans.get("report") or "-", report_problem=ans.get("report_problem") or "-"))
                 await self.post_release_notes()
             except DbAway:
@@ -5957,13 +7870,30 @@ class Worker(object):
                 self.fatal_not_service()
                 return
             except Refused as e:
+                if e.hint == "worker_group_invalid":
+                    self.fatal_group("checkin_refused", e.hint)
+                    return
                 log.error(kv("checkin_refused", hint=e.hint))
                 await asyncio.sleep(30)
+
+    def group_sent(self):
+        """The worker's group for a call that takes one: its setting, or null where it has none."""
+        return {"v_worker_group": self.s.worker_group} if self.db.takes_group else {}
+
+    def fatal_group(self, what, hint):
+        """It can't happen while Settings checks the form: a fault to be seen at once (standard 2026-49-342 §1.2)."""
+        log.error(kv(what, hint=hint, variable="DS_WORKER_GROUP"))
+        self.fatal(2)
 
     def source_taken(self):
         """Whether the renewal's progress carries `source`: only where the check-in names the edition that takes it
         or a later one (note 2026-49-210 §3.1, rule 5). Decided by the four numbers, never by trying."""
         return self.contract is not None and self.contract >= SOURCE_CONTRACT
+
+    def cloud_taken(self):
+        """Whether the database takes what the types of Microsoft's cloud hand in beside a file's: a content tag, and a
+        link that came with a message."""
+        return self.contract is not None and self.contract >= CLOUD_CONTRACT
 
     async def post_release_notes(self):
         """After every check-in (standard 2026-49-187 §1.3): the file's hash, and the document when the database asks
@@ -6011,7 +7941,7 @@ class Worker(object):
 
     def report(self):
         try:
-            return scan_report()
+            return scan_report(group_key=self.group_key)
         except Exception as e:
             log.warning(kv("report_failed", error=where(e)[0]))
             return None
@@ -6114,6 +8044,10 @@ class Worker(object):
 
     async def take_held(self):
         """At start, before anything else: a queue still held is carried on with, at the same attempt."""
+        if self.group_waits:
+            self.status = "active"
+            await self.heartbeat()
+            return
         held = await self.call("sys_get_partitions_held", v_worker_id=self.worker_id)
         mine = [h for h in (held or []) if h.get("stage") == STAGE]
         if self.status == "starting":
@@ -6126,6 +8060,14 @@ class Worker(object):
 
     async def idle_loop(self):
         while not self.closing:
+            if self.group_waited and not self.group_waits and self.db.up and self.contract_ok:
+                # the database takes a group now: the worker checks in again, with its own, and starts work
+                self.group_waited = False
+                log.info(kv("worker_group_taken", work="starts"))
+                self.worker_id = None
+                await self.checkin()
+                await self.take_held()
+                continue
             if not self.ready:
                 await self._idle_wait(1.0)
                 continue
@@ -6138,7 +8080,7 @@ class Worker(object):
             try:
                 self.last_ask = _now_iso()
                 self.asks += 1
-                ans = await self.db.call("sys_post_partition_claim_next", v_worker_id=self.worker_id)
+                ans = await self.db.call("sys_post_partition_claim_next", v_worker_id=self.worker_id, **self.group_sent())
             except DbAway:
                 self.db_lost()
                 continue
@@ -6153,6 +8095,9 @@ class Worker(object):
                     self.worker_id = None
                     await self.checkin()
                     continue
+                if e.hint == "worker_group_invalid":
+                    self.fatal_group("claim_refused", e.hint)
+                    return
                 log.warning(kv("claim_refused", hint=e.hint))
                 await self._idle_wait(_jitter(self.s.poll_sec))
                 continue
@@ -6326,6 +8271,13 @@ class QueueRun(object):
         self.root_real = None
         self.dir_handle = None
         self.conns = None
+        self.drive = None               # a data source of Microsoft's cloud: its drives, or its mailboxes
+        self.fetcher = None             # its downloading threads, apart from the readers: they wait on the network
+        self.fetch_slots = Slots(self.s.downloads)
+        self.fetch_turn = asyncio.Lock()
+        self.fetched = 0                # bytes downloaded, or being downloaded, and not read yet
+        self.fetched_files = 0
+        self.source_waiting = False
         self.slots = Slots(max(1, self.s.threads))
         self.ahead = asyncio.Semaphore(max(LOOKUP_AHEAD, self.s.threads))
         self.hashing = 0                # objects in their first pass now: more fingerprints are coming
@@ -6466,9 +8418,13 @@ class QueueRun(object):
         elif self.source_type == "postgres":
             self.conns = TableConnections("postgres", connection, self.s, meter=self.source)
             await loop.run_in_executor(self.w.executor, self.conns.get)
+        elif self.source_type in CLOUD_SOURCES:
+            self.drive = CLOUD_SOURCES[self.source_type][0](self.source_type, connection, self.s, self.source, self.stop_event)
+            self.fetcher = _ContextExecutor(max_workers=self.s.downloads, thread_name_prefix="fetch")
+            await loop.run_in_executor(self.fetcher, self.drive.open)
         lookup = self.lookup if not self.full else None
         self.scope = Scope(self.s, self.run_id, self.write, self.full, self.stop_event, lookup=lookup, on_bytes=self._on_bytes,
-                           source=self.source)
+                           source=self.source, links=self.w.cloud_taken())
         connection = None
 
     def _on_bytes(self, n):
@@ -6551,6 +8507,8 @@ class QueueRun(object):
 
     async def read_page(self, objs):
         """Every object of the page is started as soon as there is room ahead; the page doesn't wait for its last."""
+        if self.source_type in MAIL_TYPES:
+            mail_batches(objs)
         for obj in objs:
             if self.end is not None or self.no_new:
                 break
@@ -6657,6 +8615,15 @@ class QueueRun(object):
                     finally:
                         self.slots.release()
                 element = self.finish_object(ih, fields)
+            elif self.source_type in CLOUD_SOURCES:
+                ctx.progress.kind, ctx.progress.size = "download", size or None      # a message's size isn't known before
+                fields = await self.process_fetched(ih, obj, ctx, size, loop)
+                if fields is None:
+                    return
+                element = self.finish_object(ih, fields)
+                if ctx.shared.get("tag") and element.get("outcome") in ("done", "skipped") and self.w.cloud_taken():
+                    element["content_tag"] = ctx.shared["tag"]
+                size = size or int((element.get("content") or {}).get("bytes") or 0)
             else:
                 raise QueueAbort("not_checkable", {})
         except Stopped:
@@ -6694,6 +8661,52 @@ class QueueRun(object):
         if self.w.s.log_level == "debug":
             log.debug(kv("object_read", location_id=loc, outcome=element.get("outcome"), code=element.get("code"),
                          parts=len(element.get("parts") or ()), pieces=ih.pieces))
+
+    async def process_fetched(self, ih, obj, ctx, size, loop):
+        """A drive's file, or a message with its attachments: brought here by a downloading thread, when there is room for
+        it, then read as any file by a reader. Returns its fields, or None when it mustn't be read."""
+        held = None
+        taken = False
+        try:
+            async with self.fetch_turn:             # in the queue's order, so a large file isn't passed over for ever
+                while self.fetched_files and self.fetched + size > DRIVE_AHEAD_BYTES:
+                    ctx.check()
+                    await self.nap(0.1)
+                taken = True
+                self.fetched += size
+                self.fetched_files += 1
+            await self.fetch_slots.acquire(Slots.FINGERPRINT)
+            self.hashing += 1
+            try:
+                ctx.check()
+                if not await self.begin(ih):
+                    return None
+                held = await loop.run_in_executor(self.fetcher, CLOUD_SOURCES[self.source_type][1], obj, ctx, self.drive)
+            finally:
+                self.hashing -= 1
+                self.lookup_wake.set()
+                self.fetch_slots.release()
+                self.source.first_read(ctx.source_clock)
+            if isinstance(held, dict):
+                fields, held = held, None
+                return fields
+            self.fetched += held.size - size        # what it is, where the queue didn't know
+            size = held.size
+            ctx.shared["tag"] = held.tag
+            known = None if self.full else await self.ask(held.sha)
+            ctx.check()
+            await self.slots.acquire(Slots.READ)
+            try:
+                h, held = held, None
+                return await loop.run_in_executor(self.w.executor, read_file, obj, h, ctx, known)
+            finally:
+                self.slots.release()
+        finally:
+            if held is not None:
+                held.close()
+            if taken:
+                self.fetched -= size
+                self.fetched_files -= 1
 
     async def begin(self, ih):
         """A thread is on the object: it is in hand from now. A suspect is announced alone, and an object of 64 MB or more
@@ -6809,6 +8822,7 @@ class QueueRun(object):
             if self.finished or self.end is not None:
                 continue
             try:
+                self.say_waiting()
                 await self.announce_due()
                 now = time.monotonic()
                 if woke or now >= next_check:
@@ -6819,6 +8833,18 @@ class QueueRun(object):
                 return
             except Exception as e:
                 log.warning(kv("handin_clock_failed", error=where(e)[0]))
+
+    def say_waiting(self):
+        """While the data source has asked the worker to wait, the worker says so; the renewals go on."""
+        if self.drive is None:
+            return
+        waiting = self.drive.held_for() > SOURCE_WAIT_SHOWN_SEC
+        if waiting != self.source_waiting:
+            self.source_waiting = waiting
+            if waiting:
+                self.w.set_work("waiting_for_source", run_id=self.run_id)
+            else:
+                self.w.set_work("working", stage=self.stage, run_id=self.run_id)
 
     async def announce_due(self):
         """Case 4: an object still in hand after ANNOUNCE_AFTER_SEC is announced, so every object the run's page lists
@@ -6846,6 +8872,8 @@ class QueueRun(object):
         self.kick.set()
         if self.conns is not None:
             self.conns.cancel_all()
+        if self.drive is not None:
+            self.drive.cancel_all()
 
     async def nap(self, sec):
         """A wait that a stop cuts short."""
@@ -7311,6 +9339,10 @@ class QueueRun(object):
             self.conns.close()
         if self.dir_handle is not None:
             self.dir_handle.close()
+        if self.fetcher is not None:
+            self.fetcher.shutdown(wait=False, cancel_futures=True)
+        if self.drive is not None:
+            self.drive.close()
         try:
             spool = os.path.join(self.s.scan_tmp, self.s.service)
             if os.path.isdir(spool) and not self.inflight:

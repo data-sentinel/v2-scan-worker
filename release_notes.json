@@ -2,6 +2,48 @@
   "format": 1,
   "versions": [
     {
+      "version": "2026.49.7",
+      "date": "2026-12-29",
+      "notes": [
+        {
+          "kind": "new",
+          "text": {
+            "en": "Files in SharePoint and OneDrive are read, just as files on a file share are."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "Messages in Exchange mailboxes are read: the subject, who sent it, who it went to, the date and the text. Each attachment, and each message attached to it, is an object of its own inside the message."
+          }
+        },
+        {
+          "kind": "changed",
+          "text": {
+            "en": "An .eml file on a file share is read as a message: its text, and each attachment as an object inside it. Until now it was read as plain text, so what is found in such a file can change. A file that was already read is read this way by the next full run, or by a run with a classification it wasn't checked for."
+          }
+        },
+        {
+          "kind": "new",
+          "text": {
+            "en": "A worker can be placed in a worker group, so that the workers on one machine work the jobs given to that machine."
+          }
+        },
+        {
+          "kind": "fixed",
+          "text": {
+            "en": "An Excel 97-2003 workbook whose file is damaged is read as far as its data can be found, sheet by sheet; what can't be read says so, and that opening it in Excel and saving it may repair it."
+          }
+        },
+        {
+          "kind": "fixed",
+          "text": {
+            "en": "An older Word or PowerPoint document that holds an embedded workbook is no longer taken for a workbook and marked failed."
+          }
+        }
+      ]
+    },
+    {
       "version": "2026.49.6",
       "date": "2026-12-21",
       "notes": [
